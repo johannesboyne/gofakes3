@@ -152,15 +152,28 @@ func TestContextS3ClientDefault(t *testing.T) {
 	tmpDir := t.TempDir()
 	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+	t.Setenv("AWS_SESSION_TOKEN", "")
+	t.Setenv("AWS_PROFILE", "")
+	t.Setenv("AWS_DEFAULT_PROFILE", "")
 	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
 	t.Setenv("AWS_ENDPOINT_URL", "")
 	t.Setenv("AWS_ENDPOINT_URL_S3", "")
 	t.Setenv("AWS_CONFIG_FILE", filepath.Join(tmpDir, "missing-config"))
 	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(tmpDir, "missing-creds"))
 
-	t.Run("signs requests against local endpoint", func(t *testing.T) {
+	t.Run("signs requests against local endpoint and overrides AWS_ENDPOINT_URL_S3", func(t *testing.T) {
+		var trapHits atomic.Int64
+		trapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			trapHits.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer trapSrv.Close()
+		t.Setenv("AWS_ENDPOINT_URL_S3", trapSrv.URL)
+
 		var gotAuth string
+		var targetHits atomic.Int64
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits.Add(1)
 			gotAuth = r.Header.Get("Authorization")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>`))
@@ -180,8 +193,35 @@ func TestContextS3ClientDefault(t *testing.T) {
 		if _, err := client.GetBucketLocation(ctx, &s3.GetBucketLocationInput{Bucket: aws.String("signed-check")}); err != nil {
 			t.Fatalf("GetBucketLocation failed: %v", err)
 		}
+		if trapHits.Load() != 0 {
+			t.Fatalf("expected 0 hits on AWS_ENDPOINT_URL_S3 trap server, got %d", trapHits.Load())
+		}
+		if targetHits.Load() != 1 {
+			t.Fatalf("expected 1 hit on explicit -endpoint server, got %d", targetHits.Load())
+		}
 		if !strings.HasPrefix(gotAuth, "AWS4-HMAC-SHA256 ") {
 			t.Fatalf("expected SigV4 Authorization header, got %q", gotAuth)
+		}
+	})
+
+	t.Run("allows credential-free local endpoint probes", func(t *testing.T) {
+		t.Setenv("AWS_ACCESS_KEY_ID", "")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+
+		ts := httptest.NewServer(gofakes3.New(s3mem.New(), gofakes3.WithLogger(gofakes3.DiscardLog())).Server())
+		defer ts.Close()
+
+		ctx := &Context{
+			Context: context.Background(),
+			config: Config{
+				S3Endpoint:  ts.URL,
+				S3Region:    "us-east-1",
+				S3PathStyle: true,
+			},
+			rand: rand.New(rand.NewSource(1)),
+		}
+		if err := (S300006GetBucketLocationNoSuchBucket{}).Run(ctx); err != nil {
+			t.Fatalf("expected credential-free local probe to succeed, got %v", err)
 		}
 	})
 
@@ -307,22 +347,40 @@ func newStubAssumerContext(t *testing.T, bucket string, handler http.HandlerFunc
 	}
 }
 
-func newSeededDeleteStub(t *testing.T, bucket string, onVersions http.HandlerFunc) *Context {
+func newSeededDeleteStub(t *testing.T, bucket string, onVersions func(w http.ResponseWriter, r *http.Request, keys []string), onList func(w http.ResponseWriter, r *http.Request, keys []string)) *Context {
 	t.Helper()
-	var versionSeq atomic.Int64
+	var (
+		versionSeq atomic.Int64
+		mu         sync.Mutex
+		keys       []string
+	)
 	return newStubAssumerContext(t, bucket, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Query().Has("versioning"):
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>`))
 		case r.Method == http.MethodPut:
+			key := strings.TrimPrefix(r.URL.Path, "/"+bucket+"/")
+			mu.Lock()
+			if len(keys) == 0 || keys[len(keys)-1] != key {
+				keys = append(keys, key)
+			}
+			mu.Unlock()
 			w.Header().Set("x-amz-version-id", "v"+strconv.FormatInt(versionSeq.Add(1), 10))
 			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>`))
 		case r.Method == http.MethodGet && r.URL.Query().Has("versions") && onVersions != nil:
-			onVersions(w, r)
+			mu.Lock()
+			ks := append([]string(nil), keys...)
+			mu.Unlock()
+			onVersions(w, r, ks)
+		case r.Method == http.MethodGet && onList != nil:
+			mu.Lock()
+			ks := append([]string(nil), keys...)
+			mu.Unlock()
+			onList(w, r, ks)
 		default:
 			w.WriteHeader(http.StatusInternalServerError)
 		}
@@ -385,18 +443,56 @@ func TestS3AssumerErrorPaths(t *testing.T) {
 		}
 	})
 
-	t.Run("S300008 fails when delete marker is missing", func(t *testing.T) {
-		ctx := newSeededDeleteStub(t, "no-delete-marker", func(w http.ResponseWriter, r *http.Request) {
+	t.Run("S300008 fails on stale delete marker for deleted key", func(t *testing.T) {
+		ctx := newSeededDeleteStub(t, "stale-delete-marker", func(w http.ResponseWriter, r *http.Request, keys []string) {
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><DeleteMarker><Key>other</Key><IsLatest>false</IsLatest></DeleteMarker></ListVersionsResult>`))
-		})
+			_, _ = w.Write([]byte(`<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><DeleteMarker><Key>` + keys[0] + `</Key><IsLatest>false</IsLatest></DeleteMarker></ListVersionsResult>`))
+		}, nil)
 		if err := (S300008HideDeleteMarkers{}).Run(ctx); err == nil || !strings.Contains(err.Error(), "delete marker") {
-			t.Fatalf("expected missing delete marker error, got %v", err)
+			t.Fatalf("expected missing delete marker error for stale marker, got %v", err)
+		}
+	})
+
+	t.Run("S300008 fails on latest delete marker for another key", func(t *testing.T) {
+		ctx := newSeededDeleteStub(t, "other-delete-marker", func(w http.ResponseWriter, r *http.Request, keys []string) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><DeleteMarker><Key>` + keys[1] + `</Key><IsLatest>true</IsLatest></DeleteMarker></ListVersionsResult>`))
+		}, nil)
+		if err := (S300008HideDeleteMarkers{}).Run(ctx); err == nil || !strings.Contains(err.Error(), "delete marker") {
+			t.Fatalf("expected missing delete marker error for wrong key, got %v", err)
+		}
+	})
+
+	t.Run("S300008 follows ListObjectVersions pagination to find delete marker", func(t *testing.T) {
+		var pages atomic.Int64
+		ctx := newSeededDeleteStub(t, "paginated-delete-marker",
+			func(w http.ResponseWriter, r *http.Request, keys []string) {
+				page := pages.Add(1)
+				w.WriteHeader(http.StatusOK)
+				if page == 1 {
+					_, _ = w.Write([]byte(`<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>true</IsTruncated><NextKeyMarker>marker-key</NextKeyMarker><NextVersionIdMarker>marker-ver</NextVersionIdMarker></ListVersionsResult>`))
+					return
+				}
+				if r.URL.Query().Get("key-marker") != "marker-key" || r.URL.Query().Get("version-id-marker") != "marker-ver" {
+					t.Errorf("unexpected pagination markers: %s", r.URL.RawQuery)
+				}
+				_, _ = w.Write([]byte(`<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated><DeleteMarker><Key>` + keys[0] + `</Key><IsLatest>true</IsLatest></DeleteMarker></ListVersionsResult>`))
+			},
+			func(w http.ResponseWriter, r *http.Request, keys []string) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Contents><Key>` + keys[1] + `</Key></Contents></ListBucketResult>`))
+			},
+		)
+		if err := (S300008HideDeleteMarkers{}).Run(ctx); err != nil {
+			t.Fatalf("expected paginated S300008 to succeed, got %v", err)
+		}
+		if pages.Load() != 2 {
+			t.Fatalf("expected 2 ListObjectVersions pages, got %d", pages.Load())
 		}
 	})
 
 	t.Run("S300008 propagates ListObjectVersions error", func(t *testing.T) {
-		ctx := newSeededDeleteStub(t, "versions-err", nil)
+		ctx := newSeededDeleteStub(t, "versions-err", nil, nil)
 		if err := (S300008HideDeleteMarkers{}).Run(ctx); err == nil {
 			t.Fatal("expected ListObjectVersions error")
 		}

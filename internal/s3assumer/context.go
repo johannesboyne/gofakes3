@@ -51,8 +51,10 @@ func (c *Context) S3Client() *s3.Client {
 	if err != nil {
 		cfg = aws.Config{Region: c.config.S3Region}
 	}
-	if c.config.S3Endpoint != "" {
-		cfg.BaseEndpoint = aws.String(c.config.S3Endpoint)
+	if c.config.S3Endpoint != "" && cfg.Credentials != nil {
+		if _, credErr := cfg.Credentials.Retrieve(reqCtx); credErr != nil {
+			cfg.Credentials = aws.AnonymousCredentials{}
+		}
 	}
 	if c.config.Verbose {
 		cfg.ClientLogMode = aws.LogRequestWithBody
@@ -60,6 +62,9 @@ func (c *Context) S3Client() *s3.Client {
 
 	return s3.NewFromConfig(cfg, func(options *s3.Options) {
 		options.UsePathStyle = c.config.S3PathStyle
+		if c.config.S3Endpoint != "" {
+			options.BaseEndpoint = aws.String(c.config.S3Endpoint)
+		}
 	})
 }
 

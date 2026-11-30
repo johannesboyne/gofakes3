@@ -36,14 +36,11 @@ func (s S300008HideDeleteMarkers) Run(ctx *Context) error {
 	}
 
 	// Verify that deleting keys[0] created a latest delete marker.
-	vers, err := client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
-		Bucket: bucket,
-		Prefix: aws.String(prefix),
-	})
+	found, err := findLatestDeleteMarker(ctx, client, bucket, prefix, keys[0])
 	if err != nil {
 		return err
 	}
-	if !hasLatestDeleteMarker(vers.DeleteMarkers, keys[0]) {
+	if !found {
 		return fmt.Errorf("expected latest delete marker for key %q", keys[0])
 	}
 
@@ -66,6 +63,29 @@ func (s S300008HideDeleteMarkers) Run(ctx *Context) error {
 	}
 
 	return nil
+}
+
+func findLatestDeleteMarker(ctx *Context, client *s3.Client, bucket *string, prefix, key string) (bool, error) {
+	var keyMarker, versionIDMarker *string
+	for {
+		vers, err := client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+			Bucket:          bucket,
+			Prefix:          aws.String(prefix),
+			KeyMarker:       keyMarker,
+			VersionIdMarker: versionIDMarker,
+		})
+		if err != nil {
+			return false, err
+		}
+		if hasLatestDeleteMarker(vers.DeleteMarkers, key) {
+			return true, nil
+		}
+		if !aws.ToBool(vers.IsTruncated) || (aws.ToString(vers.NextKeyMarker) == "" && aws.ToString(vers.NextVersionIdMarker) == "") {
+			return false, nil
+		}
+		keyMarker = vers.NextKeyMarker
+		versionIDMarker = vers.NextVersionIdMarker
+	}
 }
 
 func hasLatestDeleteMarker(markers []s3types.DeleteMarkerEntry, key string) bool {
