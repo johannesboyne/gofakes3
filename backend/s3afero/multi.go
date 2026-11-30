@@ -465,8 +465,8 @@ func (db *MultiBucketBackend) PutObject(
 	// published together so a reader never sees torn writes and a metadata
 	// failure never leaves new bytes paired with old metadata.
 	hasher := md5.New()
-	perm := existingPerm(db.bucketFs, objectFilePath)
-	tmpName, err := writeTemp(db.bucketFs, objectDir, objectTempPattern, perm, input, hasher)
+	perm, existed := existingPerm(db.bucketFs, objectFilePath)
+	tmpName, err := writeTemp(db.bucketFs, objectDir, objectTempPattern, perm, existed, input, hasher)
 	if err != nil {
 		return result, err
 	}

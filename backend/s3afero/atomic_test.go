@@ -152,9 +152,9 @@ func TestPutObjectFailedRead(t *testing.T) {
 func TestLongKey(t *testing.T) {
 	for _, b := range taggingBackends(t) {
 		t.Run(b.name, func(t *testing.T) {
-			for _, length := range []int{220, 223} {
+			for _, length := range []int{220, 222, 223} {
 				key := strings.Repeat("k", length)
-				if name := newMetaStore(afero.NewMemMapFs(), nil).metaPath("test", key).object; len(name) > 233 {
+				if name := newMetaStore(afero.NewMemMapFs(), nil).metaPath("test", key).object; len(name) > 255 {
 					t.Fatalf("the metadata of the %d-byte key has a name of %d bytes", length, len(name))
 				}
 
@@ -270,19 +270,22 @@ func TestPutObjectFileMode(t *testing.T) {
 		t.Fatalf("the file of the object has the mode %v, and a file written to the directory has %v", got.Mode(), want.Mode())
 	}
 
-	// Overwriting an existing file preserves stricter permissions (e.g. 0600).
-	if err := os.Chmod(filepath.Join(dir, "k"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := single.PutObject("test", "k", nil, strings.NewReader("world"), 5, nil); err != nil {
-		t.Fatal(err)
-	}
-	got, err = os.Stat(filepath.Join(dir, "k"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Mode().Perm() != 0600 {
-		t.Fatalf("overwrite changed mode to %o, want 0600", got.Mode().Perm())
+	// Overwriting an existing file preserves permissions (both stricter 0600
+	// and broader 0664 regardless of umask).
+	for _, perm := range []os.FileMode{0600, 0664} {
+		if err := os.Chmod(filepath.Join(dir, "k"), perm); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := single.PutObject("test", "k", nil, strings.NewReader("world"), 5, nil); err != nil {
+			t.Fatal(err)
+		}
+		got, err = os.Stat(filepath.Join(dir, "k"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Mode().Perm() != perm {
+			t.Fatalf("overwrite changed mode to %o, want %o", got.Mode().Perm(), perm)
+		}
 	}
 }
 

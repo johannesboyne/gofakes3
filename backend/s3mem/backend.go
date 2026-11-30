@@ -512,6 +512,7 @@ func (db *Backend) ListBucketVersions(
 	var cnt int64 = 0
 	var lastKey string
 	var lastVersionID gofakes3.VersionID
+	var lastCommonPrefix string
 
 	// FIXME: The S3 docs have this to say on the topic of result ordering:
 	//   "The following request returns objects in the order they were stored,
@@ -532,13 +533,36 @@ func (db *Backend) ListBucketVersions(
 		}
 
 		if match.CommonPrefix {
+			if match.MatchedPart == lastCommonPrefix {
+				continue
+			}
 			result.AddPrefix(match.MatchedPart)
+			lastCommonPrefix = match.MatchedPart
+			lastKey = object.name
+			lastVersionID = ""
+			cnt++
+			if page.MaxKeys > 0 && cnt >= page.MaxKeys {
+				for iter.Next() {
+					nextObj := iter.Value().(*bucketObject)
+					var nextMatch gofakes3.PrefixMatch
+					if !prefix.Match(nextObj.name, &nextMatch) {
+						continue
+					}
+					if nextMatch.CommonPrefix && nextMatch.MatchedPart == lastCommonPrefix {
+						lastKey = nextObj.name
+						continue
+					}
+					truncated = true
+					break
+				}
+				goto done
+			}
 			continue
 		}
 
 		versions := iter.Value().(*bucketObject).Iterator()
 		if first {
-			if page.VersionIDMarker != "" {
+			if page.VersionIDMarker != "" && object.name == page.KeyMarker {
 				seekID := page.VersionIDMarker
 				if seekID == nullVersionID {
 					if nv := object.nullVersion(); nv != nil {

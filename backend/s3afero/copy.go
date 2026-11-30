@@ -176,8 +176,8 @@ func copySnapshot(req gofakes3.CopyRequest, c snapshotCopy) (result gofakes3.Cop
 	// As in PutObject, the destination and its metadata are both staged and
 	// published together. This also makes it safe to copy an object onto
 	// itself: the source is read to its end before its name gets the copy.
-	perm := existingPerm(c.fs, c.dstPath)
-	tmpName, err := writeTemp(c.fs, dstDir, objectTempPattern, perm, src, hashes...)
+	perm, existed := existingPerm(c.fs, c.dstPath)
+	tmpName, err := writeTemp(c.fs, dstDir, objectTempPattern, perm, existed, src, hashes...)
 	// Some systems do not replace a file that is open.
 	srcOpen = false
 	if closeErr := src.Close(); err == nil && closeErr != nil {
@@ -223,8 +223,8 @@ func copySnapshot(req gofakes3.CopyRequest, c snapshotCopy) (result gofakes3.Cop
 		ETag:         gofakes3.FormatETag(sum),
 		LastModified: gofakes3.NewContentTime(dstStat.ModTime()),
 	}
-	if checksumVal != "" {
-		result.SetChecksum(req.ChecksumHeader, checksumVal)
+	for k, v := range meta {
+		result.SetChecksum(k, v)
 	}
 	return result, nil
 }

@@ -63,9 +63,10 @@ func (ms *metaStore) metaPath(bucket string, object string) metaPath {
 	h.Write([]byte(object))
 	object = strings.Replace(object, "/", "_", -1)
 	object = strings.Replace(object, "\\", "_", -1)
-	// Keep the filename well below the 255-byte NAME_MAX limit on POSIX file
-	// systems while hashing the full key above to avoid collisions.
-	const maxPrefixLen = 200
+	// Keep the filename within the 255-byte NAME_MAX limit on POSIX file
+	// systems (222 + "-" + 32-char hex hash = 255) while preserving legacy
+	// filenames for all keys up to 222 bytes and hashing the full key above.
+	const maxPrefixLen = 222
 	if len(object) > maxPrefixLen {
 		n := maxPrefixLen
 		for n > 0 && !utf8.RuneStart(object[n]) {
@@ -128,7 +129,8 @@ func (ms *metaStore) stageMeta(path metaPath, meta *Metadata) (tmpName, fullPath
 		return "", "", err
 	}
 
-	tmpName, err = writeTemp(ms.fs, dir, metaTempPattern, 0666, bytes.NewReader(bts))
+	perm, existed := existingPerm(ms.fs, fullPath)
+	tmpName, err = writeTemp(ms.fs, dir, metaTempPattern, perm, existed, bytes.NewReader(bts))
 	if err != nil {
 		return "", "", err
 	}

@@ -382,8 +382,8 @@ func decodeTagElement(dec *xml.Decoder) (Tag, error) {
 				if key != nil {
 					return Tag{}, ErrMalformedXML
 				}
-				var s string
-				if err := dec.DecodeElement(&s, &tok); err != nil {
+				s, err := decodeTextOnlyElement(dec)
+				if err != nil {
 					return Tag{}, err
 				}
 				key = &s
@@ -391,8 +391,8 @@ func decodeTagElement(dec *xml.Decoder) (Tag, error) {
 				if value != nil {
 					return Tag{}, ErrMalformedXML
 				}
-				var s string
-				if err := dec.DecodeElement(&s, &tok); err != nil {
+				s, err := decodeTextOnlyElement(dec)
+				if err != nil {
 					return Tag{}, err
 				}
 				value = &s
@@ -406,6 +406,25 @@ func decodeTagElement(dec *xml.Decoder) (Tag, error) {
 		case xml.Comment:
 		default:
 			return Tag{}, ErrMalformedXML
+		}
+	}
+}
+
+func decodeTextOnlyElement(dec *xml.Decoder) (string, error) {
+	var b strings.Builder
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return "", err
+		}
+		switch tok := tok.(type) {
+		case xml.EndElement:
+			return b.String(), nil
+		case xml.CharData:
+			b.Write(tok)
+		case xml.Comment:
+		default:
+			return "", ErrMalformedXML
 		}
 	}
 }

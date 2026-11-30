@@ -588,6 +588,7 @@ func TestReadTaggingBody(t *testing.T) {
 		{"unknown child in TagSet", `<Tagging><TagSet><Tga><Key>k</Key><Value>v</Value></Tga></TagSet></Tagging>`, nil, ErrMalformedXML},
 		{"unknown child in Tag", `<Tagging><TagSet><Tag><Key>k</Key><Value>v</Value><Extra/></Tag></TagSet></Tagging>`, nil, ErrMalformedXML},
 		{"unknown child in Tagging", `<Tagging><TagSet/><Other/></Tagging>`, nil, ErrMalformedXML},
+		{"nested element in Value", `<Tagging><TagSet><Tag><Key>k</Key><Value><Nested/></Value></Tag></TagSet></Tagging>`, nil, ErrMalformedXML},
 		{"duplicate TagSet", `<Tagging><TagSet/><TagSet/></Tagging>`, nil, ErrMalformedXML},
 		{"no body", ``, nil, ErrMalformedXML},
 	} {
@@ -631,6 +632,16 @@ func TestReadTaggingBodyChunkedTrailer(t *testing.T) {
 
 	if _, err := g.readTaggingBody(chunked("AAAAAA==")); !HasErrorCode(err, ErrBadDigest) {
 		t.Fatalf("bad chunked trailer: expected BadDigest, got %v", err)
+	}
+
+	// Declared checksum trailer omitted from chunked stream must fail.
+	missingPayload := fmt.Sprintf("%x\r\n%s\r\n0\r\n\r\n", len(xmlBody), xmlBody)
+	missingReq := httptest.NewRequest(http.MethodPut, "/bucket/object?tagging", strings.NewReader(missingPayload))
+	missingReq.Header.Set("X-Amz-Content-Sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+	missingReq.Header.Set("X-Amz-Trailer", "x-amz-checksum-crc32")
+	missingReq.Header.Set("X-Amz-Sdk-Checksum-Algorithm", "CRC32")
+	if _, err := g.readTaggingBody(missingReq); !HasErrorCode(err, ErrBadDigest) {
+		t.Fatalf("missing chunked trailer: expected BadDigest, got %v", err)
 	}
 }
 

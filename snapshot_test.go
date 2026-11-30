@@ -618,9 +618,13 @@ func TestCopyObjectChecksumAlgorithm(t *testing.T) {
 			t.Fatalf("the source has the CRC32 %q, want %q", aws.ToString(out.ChecksumCRC32), crc32Base64(body))
 		}
 
-		// COPY: everything of the source.
-		_, err = svc.CopyObject(ctx, &s3.CopyObjectInput{Bucket: bucket, Key: aws.String("copy"), CopySource: aws.String(defaultBucket + "/src")})
+		// COPY: everything of the source, including inherited checksum in XML result.
+		copyResp, err := svc.CopyObject(ctx, &s3.CopyObjectInput{Bucket: bucket, Key: aws.String("copy"), CopySource: aws.String(defaultBucket + "/src")})
 		ts.OK(err)
+		if aws.ToString(copyResp.CopyObjectResult.ChecksumCRC32) != crc32Base64(body) {
+			t.Fatalf("COPY CopyObjectResult.ChecksumCRC32 = %q, want %q",
+				aws.ToString(copyResp.CopyObjectResult.ChecksumCRC32), crc32Base64(body))
+		}
 		out := head("copy")
 		if aws.ToString(out.ChecksumCRC32) != crc32Base64(body) || aws.ToString(out.CacheControl) != "no-cache" || aws.ToString(out.ContentLanguage) != "de" {
 			t.Fatalf("COPY: got CRC32 %q, Cache-Control %q and Content-Language %q",
@@ -754,6 +758,35 @@ func TestCopyObjectConcreteEmbeddedOverride(t *testing.T) {
 
 	if backend.copyCalls != 1 || backend.condCalls != 1 {
 		t.Fatalf("expected 1 CopyObject and 1 CopyObjectConditional call, got %d and %d", backend.copyCalls, backend.condCalls)
+	}
+}
+
+type embeddedMemSnapshotOverride struct {
+	*s3mem.Backend
+	snapshotCalls int
+}
+
+func (b *embeddedMemSnapshotOverride) CopyObjectSnapshot(req gofakes3.CopyRequest) (gofakes3.CopyObjectResult, gofakes3.VersionID, gofakes3.VersionID, error) {
+	b.snapshotCalls++
+	return gofakes3.CopyObjectResult{}, "", "", gofakes3.ErrNotImplemented
+}
+
+// Embedding a concrete SnapshotCopyBackend and declaring a custom
+// CopyObjectSnapshot override must still invoke that override.
+func TestCopyObjectConcreteEmbeddedSnapshotOverride(t *testing.T) {
+	backend := &embeddedMemSnapshotOverride{Backend: s3mem.New()}
+	ts := newTestServer(t, withBackend(backend))
+	defer ts.Close()
+	svc := ts.s3Client()
+	ctx := context.TODO()
+
+	ts.backendPutString(defaultBucket, "src", nil, "hello")
+	_, err := svc.CopyObject(ctx, &s3.CopyObjectInput{
+		Bucket: aws.String(defaultBucket), Key: aws.String("dst"), CopySource: aws.String(defaultBucket + "/src"),
+	})
+	assertErrorStatus(t, "embedded snapshot override", err, gofakes3.ErrNotImplemented, http.StatusNotImplemented)
+	if backend.snapshotCalls != 1 {
+		t.Fatalf("expected 1 CopyObjectSnapshot call, got %d", backend.snapshotCalls)
 	}
 }
 

@@ -89,8 +89,8 @@ func (db *Backend) CopyObjectSnapshot(req gofakes3.CopyRequest) (result gofakes3
 			ETag:         gofakes3.FormatETag(t.Hash),
 			LastModified: gofakes3.NewContentTime(mod),
 		}
-		if checksumVal != "" {
-			result.SetChecksum(req.ChecksumHeader, checksumVal)
+		for k, v := range meta {
+			result.SetChecksum(k, v)
 		}
 		return nil
 	})

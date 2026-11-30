@@ -91,8 +91,8 @@ func (db *Backend) CopyObjectSnapshot(req gofakes3.CopyRequest) (result gofakes3
 		ETag:         gofakes3.FormatETag(src.hash),
 		LastModified: gofakes3.NewContentTime(item.lastModified),
 	}
-	if checksumVal != "" {
-		result.SetChecksum(req.ChecksumHeader, checksumVal)
+	for k, v := range meta {
+		result.SetChecksum(k, v)
 	}
 	return result, srcObj.VersionID, bucket.resolvedVersionID(item), nil
 }
