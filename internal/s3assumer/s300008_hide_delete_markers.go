@@ -93,8 +93,8 @@ func findLatestDeleteMarker(ctx *Context, client *s3.Client, bucket *string, pre
 			key:       aws.ToString(vers.NextKeyMarker),
 			versionID: aws.ToString(vers.NextVersionIdMarker),
 		}
-		if next.key == "" && next.versionID == "" {
-			return false, fmt.Errorf("truncated ListObjectVersions response missing continuation markers")
+		if next.key == "" {
+			return false, fmt.Errorf("truncated ListObjectVersions response missing NextKeyMarker")
 		}
 		if _, dup := seen[next]; dup {
 			return false, fmt.Errorf("repeated ListObjectVersions continuation marker (%q, %q)", next.key, next.versionID)

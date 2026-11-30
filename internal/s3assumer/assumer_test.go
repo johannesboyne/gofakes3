@@ -153,7 +153,10 @@ func TestContextS3ClientDefault(t *testing.T) {
 	tmpDir := t.TempDir()
 	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+	t.Setenv("AWS_ACCESS_KEY", "")
+	t.Setenv("AWS_SECRET_KEY", "")
 	t.Setenv("AWS_SESSION_TOKEN", "")
+	t.Setenv("AWS_SECURITY_TOKEN", "")
 	t.Setenv("AWS_PROFILE", "")
 	t.Setenv("AWS_DEFAULT_PROFILE", "")
 	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
@@ -279,7 +282,7 @@ func TestContextS3ClientDefault(t *testing.T) {
 			t.Fatalf("expected 1 request to local server, got %d", gotReqs.Load())
 		}
 		if gotAuth != "" {
-			t.Fatalf("expected unsigned request with empty Authorization header, got %q", gotAuth)
+			t.Fatal("expected unsigned request, but Authorization header was present")
 		}
 	})
 
@@ -314,6 +317,9 @@ func TestContextS3ClientDefault(t *testing.T) {
 			rand:    rand.New(rand.NewSource(1)),
 		}
 		client := ctx.S3Client()
+		if _, ok := client.Options().HTTPClient.(failingHTTPClient); !ok {
+			t.Fatalf("expected fail-closed HTTPClient, got %T", client.Options().HTTPClient)
+		}
 		_, err := client.GetBucketLocation(ctx, &s3.GetBucketLocationInput{Bucket: aws.String("cfg-err-check")})
 		if err == nil || !strings.Contains(err.Error(), "load AWS config") {
 			t.Fatalf("expected load AWS config error, got %v", err)
@@ -559,13 +565,13 @@ func TestS3AssumerErrorPaths(t *testing.T) {
 		}
 	})
 
-	t.Run("S300008 fails on truncated ListObjectVersions missing markers", func(t *testing.T) {
+	t.Run("S300008 fails on truncated ListObjectVersions missing NextKeyMarker", func(t *testing.T) {
 		ctx := newSeededDeleteStub(t, "missing-ver-markers", func(w http.ResponseWriter, r *http.Request, keys []string) {
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>true</IsTruncated></ListVersionsResult>`))
+			_, _ = w.Write([]byte(`<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>true</IsTruncated><NextVersionIdMarker>orphan-v</NextVersionIdMarker></ListVersionsResult>`))
 		}, nil)
-		if err := (S300008HideDeleteMarkers{}).Run(ctx); err == nil || !strings.Contains(err.Error(), "missing continuation markers") {
-			t.Fatalf("expected missing continuation markers error, got %v", err)
+		if err := (S300008HideDeleteMarkers{}).Run(ctx); err == nil || !strings.Contains(err.Error(), "missing NextKeyMarker") {
+			t.Fatalf("expected missing NextKeyMarker error, got %v", err)
 		}
 	})
 
