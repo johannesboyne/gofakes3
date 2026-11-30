@@ -27,12 +27,10 @@ func (s S300006GetBucketLocationNoSuchBucket) Run(ctx *Context) error {
 		})
 		_ = rs
 		var aerr *types.NoSuchBucket
-		if !errors.As(err, &aerr) {
-			return fmt.Errorf("expected NoSuchBucket, found %s", err)
-		} else if err != nil {
-			return err
-		} else {
+		if err == nil {
 			return fmt.Errorf("expected NoSuchBucket, but call succeeded: %+v", rs)
+		} else if !errors.As(err, &aerr) {
+			return fmt.Errorf("expected NoSuchBucket, found %w", err)
 		}
 	}
 

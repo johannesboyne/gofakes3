@@ -295,7 +295,7 @@ type Backend interface {
 	// may be nil.
 	//
 	// The size can be used if the backend needs to read the whole reader; use
-	// gofakes3.ReadAll() for this job rather than ioutil.ReadAll().
+	// gofakes3.ReadAll() for this job rather than io.ReadAll().
 	//
 	// If conditions is not nil, the backend should check the conditions before
 	// writing the object. If conditions fail, it should return ErrPreconditionFailed

@@ -5,7 +5,7 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"os"
 	"reflect"
 	"testing"
@@ -60,7 +60,7 @@ func TestPutGet(t *testing.T) {
 				t.Fatal(obj.Metadata, "!=", meta)
 			}
 
-			result, err := ioutil.ReadAll(obj.Contents)
+			result, err := io.ReadAll(obj.Contents)
 			defer obj.Contents.Close()
 			if err != nil {
 				t.Fatal(err)
@@ -106,7 +106,7 @@ func TestPutGetRange(t *testing.T) {
 				t.Fatal(obj.Metadata, "!=", meta)
 			}
 
-			result, err := ioutil.ReadAll(obj.Contents)
+			result, err := io.ReadAll(obj.Contents)
 			defer obj.Contents.Close()
 			if err != nil {
 				t.Fatal(err)
@@ -293,7 +293,7 @@ func TestPutDeleteMulti(t *testing.T) {
 func TestMultiCreateBucket(t *testing.T) {
 	// Some bugs surfaced in the bucket creation logic in the MultiBucket backend
 	// that only occur when using a real FS.
-	tmp, err := ioutil.TempDir("", "")
+	tmp, err := os.MkdirTemp("", "")
 	if err != nil {
 		t.Fatal(err)
 	}

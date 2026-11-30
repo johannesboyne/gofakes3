@@ -3,7 +3,6 @@ package gofakes3_test
 import (
 	"bytes"
 	"context"
-	"io/ioutil"
 	"os"
 	"testing"
 
@@ -40,7 +39,7 @@ func createAllBackends(t *testing.T) []backendTestCase {
 	})
 
 	// 2. s3bolt backend
-	tempBoltFile, err := ioutil.TempFile("", "gofakes3-test-*.db")
+	tempBoltFile, err := os.CreateTemp("", "gofakes3-test-*.db")
 	if err != nil {
 		t.Fatal("Failed to create temp bolt file:", err)
 	}

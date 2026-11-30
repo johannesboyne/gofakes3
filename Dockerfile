@@ -9,7 +9,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -installsuffix cgo -o /out/main ./cmd/gofakes3
 
 FROM scratch
-ADD ca-certificates.crt /etc/ssl/certs/
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=build /out/main /
 EXPOSE 9000
 CMD ["/main", "-backend", "mem"]

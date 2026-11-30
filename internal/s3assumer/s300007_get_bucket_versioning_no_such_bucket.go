@@ -28,12 +28,10 @@ func (s S300007BucketVersioningNoSuchBucket) Run(ctx *Context) error {
 		})
 		_ = rs
 		var aerr *s3types.NoSuchBucket
-		if !errors.As(err, &aerr) {
-			return fmt.Errorf("expected NoSuchBucket, found %s", err)
-		} else if err != nil {
-			return err
-		} else {
+		if err == nil {
 			return fmt.Errorf("expected NoSuchBucket, but call succeeded: %+v", rs)
+		} else if !errors.As(err, &aerr) {
+			return fmt.Errorf("expected NoSuchBucket, found %w", err)
 		}
 	}
 
@@ -46,12 +44,10 @@ func (s S300007BucketVersioningNoSuchBucket) Run(ctx *Context) error {
 		})
 		_ = rs
 		var aerr *s3types.NoSuchBucket
-		if !errors.As(err, &aerr) {
-			return fmt.Errorf("expected NoSuchBucket, found %s", err.Error())
-		} else if err != nil {
-			return err
-		} else {
+		if err == nil {
 			return fmt.Errorf("expected NoSuchBucket, but call succeeded: %+v", rs)
+		} else if !errors.As(err, &aerr) {
+			return fmt.Errorf("expected NoSuchBucket, found %w", err)
 		}
 	}
 

@@ -1,5 +1,4 @@
 //go:build tools
-// +build tools
 
 // Run this script like so:
 //
@@ -13,7 +12,6 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"log"
 	"os"
 	"os/exec"
@@ -50,8 +48,6 @@ func run() error {
 	default:
 		return fmt.Errorf("unknown command %v: expected %s", command, commandNames)
 	}
-
-	return nil
 }
 
 func runBuildDocker() error {
@@ -121,7 +117,7 @@ func runCover(args []string) error {
 	var files []string
 
 	for _, pkg := range pkgs {
-		covFile, err := ioutil.TempFile("", "")
+		covFile, err := os.CreateTemp("", "")
 		if err != nil {
 			return err
 		}
