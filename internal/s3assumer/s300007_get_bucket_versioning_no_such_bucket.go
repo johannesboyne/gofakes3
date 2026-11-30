@@ -1,11 +1,6 @@
 package main
 
 import (
-	"encoding/hex"
-	"errors"
-	"fmt"
-	"math/rand"
-
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -17,39 +12,22 @@ type S300007BucketVersioningNoSuchBucket struct{}
 
 func (s S300007BucketVersioningNoSuchBucket) Run(ctx *Context) error {
 	client := ctx.S3Client()
+	bucket := ctx.RandString(40)
 
-	var b [40]byte
-	rand.Read(b[:])
-	bucket := hex.EncodeToString(b[:])
-
-	{ // GetBucketVersioning
-		rs, err := client.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{
-			Bucket: aws.String(bucket),
-		})
-		_ = rs
-		var aerr *s3types.NoSuchBucket
-		if err == nil {
-			return fmt.Errorf("expected NoSuchBucket, but call succeeded: %+v", rs)
-		} else if !errors.As(err, &aerr) {
-			return fmt.Errorf("expected NoSuchBucket, found %w", err)
-		}
+	// GetBucketVersioning
+	getRs, err := client.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{
+		Bucket: aws.String(bucket),
+	})
+	if err := expectNoSuchBucket(getRs, err); err != nil {
+		return err
 	}
 
-	{ // PutBucketVersioning
-		rs, err := client.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{
-			Bucket: aws.String("gofakes3.shabbyrobe.org"),
-			VersioningConfiguration: &s3types.VersioningConfiguration{
-				Status: s3types.BucketVersioningStatusEnabled,
-			},
-		})
-		_ = rs
-		var aerr *s3types.NoSuchBucket
-		if err == nil {
-			return fmt.Errorf("expected NoSuchBucket, but call succeeded: %+v", rs)
-		} else if !errors.As(err, &aerr) {
-			return fmt.Errorf("expected NoSuchBucket, found %w", err)
-		}
-	}
-
-	return nil
+	// PutBucketVersioning
+	putRs, err := client.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{
+		Bucket: aws.String("gofakes3.shabbyrobe.org"),
+		VersioningConfiguration: &s3types.VersioningConfiguration{
+			Status: s3types.BucketVersioningStatusEnabled,
+		},
+	})
+	return expectNoSuchBucket(putRs, err)
 }

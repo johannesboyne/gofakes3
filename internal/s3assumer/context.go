@@ -1,20 +1,24 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math/rand"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 )
 
 type Context struct {
 	context.Context
 	config Config
 	rand   *rand.Rand
+	client *s3.Client
 }
 
 func (c *Context) Config() Config           { return c.config }
@@ -28,6 +32,10 @@ func (c *Context) RandBytes(sz int) []byte {
 }
 
 func (c *Context) S3Client() *s3.Client {
+	if c.client != nil {
+		return c.client
+	}
+
 	config := aws.Config{
 		BaseEndpoint: aws.String(c.config.S3Endpoint),
 		Region:       c.config.S3Region,
@@ -92,6 +100,45 @@ func (c *Context) getBucketVersioning(client *s3.Client, bucket string) (*s3.Get
 	}
 
 	return vers, nil
+}
+
+func expectNoSuchBucket(rs any, err error) error {
+	if err == nil {
+		return fmt.Errorf("expected NoSuchBucket, but call succeeded: %+v", rs)
+	}
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) || apiErr.ErrorCode() != "NoSuchBucket" {
+		return fmt.Errorf("expected NoSuchBucket, found %w", err)
+	}
+	return nil
+}
+
+func (c *Context) seedVersionedPair(client *s3.Client, bucket string, versionsPerKey int) (prefix string, keys []string, versions map[string][]string, err error) {
+	if err := c.EnsureVersioningEnabled(client, bucket); err != nil {
+		return "", nil, nil, err
+	}
+
+	prefix = c.RandString(10) + "/"
+	keys = []string{prefix + c.RandString(20), prefix + c.RandString(20)}
+	versions = make(map[string][]string, len(keys))
+	bucketPtr := aws.String(bucket)
+
+	for _, key := range keys {
+		for i := 0; i < versionsPerKey; i++ {
+			body := c.RandBytes(32)
+			vrs, err := client.PutObject(c, &s3.PutObjectInput{
+				Key:    aws.String(key),
+				Bucket: bucketPtr,
+				Body:   bytes.NewReader(body),
+			})
+			if err != nil {
+				return "", nil, nil, err
+			}
+			versions[key] = append(versions[key], aws.ToString(vrs.VersionId))
+		}
+	}
+
+	return prefix, keys, versions, nil
 }
 
 type Logger struct{}

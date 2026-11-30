@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"fmt"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -13,35 +12,16 @@ type S300008HideDeleteMarkers struct{}
 
 func (s S300008HideDeleteMarkers) Run(ctx *Context) error {
 	client := ctx.S3Client()
-	config := ctx.Config()
-	bucket := aws.String(config.BucketStandard())
+	bucketName := ctx.Config().BucketStandard()
+	bucket := aws.String(bucketName)
 
-	if err := ctx.EnsureVersioningEnabled(client, config.BucketStandard()); err != nil {
+	prefix, keys, _, err := ctx.seedVersionedPair(client, bucketName, 2)
+	if err != nil {
 		return err
 	}
 
-	prefix := ctx.RandString(10) + "/"
-	key1, key2 := prefix+ctx.RandString(20), prefix+ctx.RandString(20)
-	keys := []string{key1, key2}
-
-	versions := map[string][]string{}
-	for _, key := range keys {
-		for i := 0; i < 2; i++ {
-			body := ctx.RandBytes(32)
-			vrs, err := client.PutObject(ctx, &s3.PutObjectInput{
-				Key:    aws.String(key),
-				Bucket: bucket,
-				Body:   bytes.NewReader(body),
-			})
-			if err != nil {
-				return err
-			}
-			versions[key] = append(versions[key], aws.ToString(vrs.VersionId))
-		}
-	}
-
 	// delete one of the objects
-	_, err := client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+	_, err = client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
 		Bucket: bucket,
 		Delete: &s3types.Delete{
 			Objects: []s3types.ObjectIdentifier{
