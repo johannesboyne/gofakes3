@@ -12,7 +12,7 @@ type S300007BucketVersioningNoSuchBucket struct{}
 
 func (s S300007BucketVersioningNoSuchBucket) Run(ctx *Context) error {
 	client := ctx.S3Client()
-	bucket := ctx.RandString(40)
+	bucket := ctx.RandString(20)
 
 	// GetBucketVersioning
 	getRs, err := client.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{
@@ -24,7 +24,7 @@ func (s S300007BucketVersioningNoSuchBucket) Run(ctx *Context) error {
 
 	// PutBucketVersioning
 	putRs, err := client.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{
-		Bucket: aws.String("gofakes3.shabbyrobe.org"),
+		Bucket: aws.String(bucket),
 		VersioningConfiguration: &s3types.VersioningConfiguration{
 			Status: s3types.BucketVersioningStatusEnabled,
 		},

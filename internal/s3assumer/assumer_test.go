@@ -6,7 +6,11 @@ import (
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -32,9 +36,10 @@ func newTestAssumerContext(t *testing.T, bucket string, createBucket bool, httpC
 	t.Cleanup(ts.Close)
 
 	cfg := aws.Config{
-		BaseEndpoint: aws.String(ts.URL),
-		Region:       "us-east-1",
-		Credentials:  credentials.NewStaticCredentialsProvider("test", "test", ""),
+		BaseEndpoint:     aws.String(ts.URL),
+		Region:           "us-east-1",
+		Credentials:      credentials.NewStaticCredentialsProvider("test", "test", ""),
+		RetryMaxAttempts: 1,
 	}
 	if httpClient != nil {
 		cfg.HTTPClient = httpClient
@@ -55,6 +60,43 @@ func newTestAssumerContext(t *testing.T, bucket string, createBucket bool, httpC
 		rand:   rand.New(rand.NewSource(1)),
 		client: client,
 	}
+}
+
+func isValidS3BucketName(name string) bool {
+	if len(name) < 3 || len(name) > 63 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit && c != '-' {
+			return false
+		}
+		if (i == 0 || i == len(name)-1) && c == '-' {
+			return false
+		}
+	}
+	return true
+}
+
+type recordedRequest struct {
+	method string
+	bucket string
+}
+
+type recordingTransport struct {
+	base http.RoundTripper
+	mu   sync.Mutex
+	reqs []recordedRequest
+}
+
+func (r *recordingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	bucket := strings.Split(strings.TrimPrefix(req.URL.Path, "/"), "/")[0]
+	r.mu.Lock()
+	r.reqs = append(r.reqs, recordedRequest{method: req.Method, bucket: bucket})
+	r.mu.Unlock()
+	return r.base.RoundTrip(req)
 }
 
 func TestExpectNoSuchBucket(t *testing.T) {
@@ -82,20 +124,96 @@ func TestExpectNoSuchBucket(t *testing.T) {
 	}
 }
 
+func TestAppendDistinctVersion(t *testing.T) {
+	if _, err := appendDistinctVersion(nil, "k", nil); err == nil {
+		t.Fatal("expected error for nil version ID")
+	}
+	if _, err := appendDistinctVersion(nil, "k", aws.String("")); err == nil {
+		t.Fatal("expected error for empty version ID")
+	}
+	if _, err := appendDistinctVersion(nil, "k", aws.String("null")); err == nil {
+		t.Fatal("expected error for \"null\" version ID")
+	}
+
+	vers, err := appendDistinctVersion(nil, "k", aws.String("v1"))
+	if err != nil || len(vers) != 1 || vers[0] != "v1" {
+		t.Fatalf("unexpected result for first version: %v, %v", vers, err)
+	}
+	if _, err := appendDistinctVersion(vers, "k", aws.String("v1")); err == nil {
+		t.Fatal("expected error for duplicate version ID")
+	}
+	vers, err = appendDistinctVersion(vers, "k", aws.String("v2"))
+	if err != nil || len(vers) != 2 || vers[1] != "v2" {
+		t.Fatalf("unexpected result for second version: %v, %v", vers, err)
+	}
+}
+
 func TestContextS3ClientDefault(t *testing.T) {
-	ctx := &Context{
-		Context: context.Background(),
-		config: Config{
-			S3Endpoint:  "http://127.0.0.1:9000",
-			S3Region:    "us-east-1",
-			S3PathStyle: true,
-			Verbose:     true,
-		},
-		rand: rand.New(rand.NewSource(1)),
-	}
-	if client := ctx.S3Client(); client == nil {
-		t.Fatal("expected non-nil default S3 client")
-	}
+	tmpDir := t.TempDir()
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	t.Setenv("AWS_ENDPOINT_URL", "")
+	t.Setenv("AWS_ENDPOINT_URL_S3", "")
+	t.Setenv("AWS_CONFIG_FILE", filepath.Join(tmpDir, "missing-config"))
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(tmpDir, "missing-creds"))
+
+	t.Run("signs requests against local endpoint", func(t *testing.T) {
+		var gotAuth string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAuth = r.Header.Get("Authorization")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>`))
+		}))
+		defer srv.Close()
+
+		ctx := &Context{
+			Context: context.Background(),
+			config: Config{
+				S3Endpoint:  srv.URL,
+				S3Region:    "us-east-1",
+				S3PathStyle: true,
+			},
+			rand: rand.New(rand.NewSource(1)),
+		}
+		client := ctx.S3Client()
+		if _, err := client.GetBucketLocation(ctx, &s3.GetBucketLocationInput{Bucket: aws.String("signed-check")}); err != nil {
+			t.Fatalf("GetBucketLocation failed: %v", err)
+		}
+		if !strings.HasPrefix(gotAuth, "AWS4-HMAC-SHA256 ") {
+			t.Fatalf("expected SigV4 Authorization header, got %q", gotAuth)
+		}
+	})
+
+	t.Run("omits BaseEndpoint when endpoint flag is empty", func(t *testing.T) {
+		ctx := &Context{
+			config: Config{
+				S3Region: "us-east-1",
+				Verbose:  true,
+			},
+			rand: rand.New(rand.NewSource(1)),
+		}
+		client := ctx.S3Client()
+		if client.Options().BaseEndpoint != nil {
+			t.Fatalf("expected nil BaseEndpoint when S3Endpoint is empty, got %q", *client.Options().BaseEndpoint)
+		}
+	})
+
+	t.Run("falls back when default config fails to load", func(t *testing.T) {
+		t.Setenv("AWS_MAX_ATTEMPTS", "not-a-number")
+
+		ctx := &Context{
+			Context: context.Background(),
+			config: Config{
+				S3Region: "eu-central-1",
+			},
+			rand: rand.New(rand.NewSource(1)),
+		}
+		client := ctx.S3Client()
+		if client.Options().Region != "eu-central-1" {
+			t.Fatalf("expected fallback region eu-central-1, got %q", client.Options().Region)
+		}
+	})
 }
 
 func TestS3AssumerAgainstGoFakeS3(t *testing.T) {
@@ -120,6 +238,42 @@ func TestS3AssumerAgainstGoFakeS3(t *testing.T) {
 	}
 }
 
+func TestMissingBucketProbesUseValidConsistentNames(t *testing.T) {
+	t.Run("S300006", func(t *testing.T) {
+		rec := &recordingTransport{base: http.DefaultTransport}
+		ctx := newTestAssumerContext(t, "assumer-test-bucket", true, &http.Client{Transport: rec})
+		if err := (S300006GetBucketLocationNoSuchBucket{}).Run(ctx); err != nil {
+			t.Fatalf("S300006 failed: %v", err)
+		}
+		if len(rec.reqs) != 1 {
+			t.Fatalf("expected 1 request, got %d", len(rec.reqs))
+		}
+		if !isValidS3BucketName(rec.reqs[0].bucket) {
+			t.Fatalf("invalid S3 bucket name %q (len=%d)", rec.reqs[0].bucket, len(rec.reqs[0].bucket))
+		}
+	})
+
+	t.Run("S300007", func(t *testing.T) {
+		rec := &recordingTransport{base: http.DefaultTransport}
+		ctx := newTestAssumerContext(t, "assumer-test-bucket", true, &http.Client{Transport: rec})
+		if err := (S300007BucketVersioningNoSuchBucket{}).Run(ctx); err != nil {
+			t.Fatalf("S300007 failed: %v", err)
+		}
+		if len(rec.reqs) != 2 {
+			t.Fatalf("expected 2 requests (GET + PUT), got %d", len(rec.reqs))
+		}
+		if rec.reqs[0].method != http.MethodGet || rec.reqs[1].method != http.MethodPut {
+			t.Fatalf("expected GET then PUT, got %+v", rec.reqs)
+		}
+		if rec.reqs[0].bucket != rec.reqs[1].bucket {
+			t.Fatalf("GET bucket %q != PUT bucket %q", rec.reqs[0].bucket, rec.reqs[1].bucket)
+		}
+		if !isValidS3BucketName(rec.reqs[0].bucket) {
+			t.Fatalf("invalid S3 bucket name %q (len=%d)", rec.reqs[0].bucket, len(rec.reqs[0].bucket))
+		}
+	})
+}
+
 var errInjectedPut = errors.New("injected put failure")
 
 type failingPutTransport struct {
@@ -133,6 +287,48 @@ func (f failingPutTransport) RoundTrip(req *http.Request) (*http.Response, error
 	return f.base.RoundTrip(req)
 }
 
+func newStubAssumerContext(t *testing.T, bucket string, handler http.HandlerFunc) *Context {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	client := s3.NewFromConfig(aws.Config{
+		BaseEndpoint:     aws.String(srv.URL),
+		Region:           "us-east-1",
+		Credentials:      credentials.NewStaticCredentialsProvider("test", "test", ""),
+		RetryMaxAttempts: 1,
+	}, func(o *s3.Options) { o.UsePathStyle = true })
+
+	return &Context{
+		Context: context.Background(),
+		config:  Config{S3TestBucketPrefix: bucket},
+		rand:    rand.New(rand.NewSource(1)),
+		client:  client,
+	}
+}
+
+func newSeededDeleteStub(t *testing.T, bucket string, onVersions http.HandlerFunc) *Context {
+	t.Helper()
+	var versionSeq atomic.Int64
+	return newStubAssumerContext(t, bucket, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Query().Has("versioning"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>`))
+		case r.Method == http.MethodPut:
+			w.Header().Set("x-amz-version-id", "v"+strconv.FormatInt(versionSeq.Add(1), 10))
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>`))
+		case r.Method == http.MethodGet && r.URL.Query().Has("versions") && onVersions != nil:
+			onVersions(w, r)
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	})
+}
+
 func TestS3AssumerErrorPaths(t *testing.T) {
 	t.Run("seedVersionedPair missing bucket", func(t *testing.T) {
 		ctx := newTestAssumerContext(t, "missing-bucket", false, nil)
@@ -144,11 +340,65 @@ func TestS3AssumerErrorPaths(t *testing.T) {
 		}
 	})
 
+	t.Run("seedVersionedPair respects canceled context before enabling versioning", func(t *testing.T) {
+		backend := s3mem.New()
+		if err := backend.CreateBucket("cancel-bucket"); err != nil {
+			t.Fatalf("create bucket: %v", err)
+		}
+		ctx := newStubAssumerContext(t, "cancel-bucket", gofakes3.New(backend, gofakes3.WithLogger(gofakes3.DiscardLog())).Server().ServeHTTP)
+
+		canceled, cancel := context.WithCancel(context.Background())
+		cancel()
+		ctx.Context = canceled
+
+		if _, _, _, err := ctx.seedVersionedPair(ctx.S3Client(), "cancel-bucket", 1); err == nil {
+			t.Fatal("expected error for canceled context")
+		}
+		ver, err := backend.VersioningConfiguration("cancel-bucket")
+		if err != nil {
+			t.Fatalf("VersioningConfiguration: %v", err)
+		}
+		if ver.Status != "" {
+			t.Fatalf("expected versioning to remain untouched on canceled context, got %q", ver.Status)
+		}
+	})
+
 	t.Run("seedVersionedPair PutObject error", func(t *testing.T) {
 		httpClient := &http.Client{Transport: failingPutTransport{base: http.DefaultTransport}}
 		ctx := newTestAssumerContext(t, "assumer-put-fail", true, httpClient)
 		if _, _, _, err := ctx.seedVersionedPair(ctx.S3Client(), "assumer-put-fail", 1); !errors.Is(err, errInjectedPut) {
 			t.Fatalf("expected injected PutObject error from seedVersionedPair, got %v", err)
+		}
+	})
+
+	t.Run("seedVersionedPair rejects missing version ID", func(t *testing.T) {
+		ctx := newStubAssumerContext(t, "unversioned-stub", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.URL.Query().Has("versioning") {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		})
+		if err := (S300008HideDeleteMarkers{}).Run(ctx); err == nil || !strings.Contains(err.Error(), "missing version ID") {
+			t.Fatalf("expected missing version ID error, got %v", err)
+		}
+	})
+
+	t.Run("S300008 fails when delete marker is missing", func(t *testing.T) {
+		ctx := newSeededDeleteStub(t, "no-delete-marker", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><DeleteMarker><Key>other</Key><IsLatest>false</IsLatest></DeleteMarker></ListVersionsResult>`))
+		})
+		if err := (S300008HideDeleteMarkers{}).Run(ctx); err == nil || !strings.Contains(err.Error(), "delete marker") {
+			t.Fatalf("expected missing delete marker error, got %v", err)
+		}
+	})
+
+	t.Run("S300008 propagates ListObjectVersions error", func(t *testing.T) {
+		ctx := newSeededDeleteStub(t, "versions-err", nil)
+		if err := (S300008HideDeleteMarkers{}).Run(ctx); err == nil {
+			t.Fatal("expected ListObjectVersions error")
 		}
 	})
 

@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
@@ -36,19 +38,29 @@ func (c *Context) S3Client() *s3.Client {
 		return c.client
 	}
 
-	config := aws.Config{
-		BaseEndpoint: aws.String(c.config.S3Endpoint),
-		Region:       c.config.S3Region,
+	reqCtx := c.Context
+	if reqCtx == nil {
+		reqCtx = context.Background()
 	}
 
+	var opts []func(*awsconfig.LoadOptions) error
+	if c.config.S3Region != "" {
+		opts = append(opts, awsconfig.WithRegion(c.config.S3Region))
+	}
+	cfg, err := awsconfig.LoadDefaultConfig(reqCtx, opts...)
+	if err != nil {
+		cfg = aws.Config{Region: c.config.S3Region}
+	}
+	if c.config.S3Endpoint != "" {
+		cfg.BaseEndpoint = aws.String(c.config.S3Endpoint)
+	}
 	if c.config.Verbose {
-		config.ClientLogMode = aws.LogRequestWithBody
+		cfg.ClientLogMode = aws.LogRequestWithBody
 	}
 
-	svc := s3.NewFromConfig(config, func(options *s3.Options) {
+	return s3.NewFromConfig(cfg, func(options *s3.Options) {
 		options.UsePathStyle = c.config.S3PathStyle
 	})
-	return svc
 }
 
 func (c *Context) EnsureVersioningEnabled(client *s3.Client, bucket string) error {
@@ -58,7 +70,7 @@ func (c *Context) EnsureVersioningEnabled(client *s3.Client, bucket string) erro
 	}
 
 	if vers.Status != s3types.BucketVersioningStatusEnabled {
-		if _, err := client.PutBucketVersioning(context.TODO(), &s3.PutBucketVersioningInput{
+		if _, err := client.PutBucketVersioning(c, &s3.PutBucketVersioningInput{
 			Bucket: aws.String(bucket),
 			VersioningConfiguration: &s3types.VersioningConfiguration{
 				Status: s3types.BucketVersioningStatusEnabled,
@@ -85,7 +97,7 @@ func (c *Context) EnsureVersioningNeverEnabled(client *s3.Client, bucket string)
 }
 
 func (c *Context) getBucketVersioning(client *s3.Client, bucket string) (*s3.GetBucketVersioningOutput, error) {
-	vers, err := client.GetBucketVersioning(context.TODO(), &s3.GetBucketVersioningInput{Bucket: aws.String(bucket)})
+	vers, err := client.GetBucketVersioning(c, &s3.GetBucketVersioningInput{Bucket: aws.String(bucket)})
 	if err != nil {
 		return nil, err
 	}
@@ -113,6 +125,17 @@ func expectNoSuchBucket(rs any, err error) error {
 	return nil
 }
 
+func appendDistinctVersion(existing []string, key string, versionID *string) ([]string, error) {
+	ver := aws.ToString(versionID)
+	if ver == "" || ver == "null" {
+		return nil, fmt.Errorf("missing version ID for key %q", key)
+	}
+	if slices.Contains(existing, ver) {
+		return nil, fmt.Errorf("duplicate version ID %q for key %q", ver, key)
+	}
+	return append(existing, ver), nil
+}
+
 func (c *Context) seedVersionedPair(client *s3.Client, bucket string, versionsPerKey int) (prefix string, keys []string, versions map[string][]string, err error) {
 	if err := c.EnsureVersioningEnabled(client, bucket); err != nil {
 		return "", nil, nil, err
@@ -134,7 +157,10 @@ func (c *Context) seedVersionedPair(client *s3.Client, bucket string, versionsPe
 			if err != nil {
 				return "", nil, nil, err
 			}
-			versions[key] = append(versions[key], aws.ToString(vrs.VersionId))
+			versions[key], err = appendDistinctVersion(versions[key], key, vrs.VersionId)
+			if err != nil {
+				return "", nil, nil, err
+			}
 		}
 	}
 

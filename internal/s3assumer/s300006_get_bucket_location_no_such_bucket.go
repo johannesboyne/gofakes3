@@ -10,7 +10,7 @@ type S300006GetBucketLocationNoSuchBucket struct{}
 
 func (s S300006GetBucketLocationNoSuchBucket) Run(ctx *Context) error {
 	client := ctx.S3Client()
-	bucket := ctx.RandString(40)
+	bucket := ctx.RandString(20)
 
 	rs, err := client.GetBucketLocation(ctx, &s3.GetBucketLocationInput{
 		Bucket: aws.String(bucket),

@@ -35,6 +35,18 @@ func (s S300008HideDeleteMarkers) Run(ctx *Context) error {
 		return err
 	}
 
+	// Verify that deleting keys[0] created a latest delete marker.
+	vers, err := client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+		Bucket: bucket,
+		Prefix: aws.String(prefix),
+	})
+	if err != nil {
+		return err
+	}
+	if !hasLatestDeleteMarker(vers.DeleteMarkers, keys[0]) {
+		return fmt.Errorf("expected latest delete marker for key %q", keys[0])
+	}
+
 	// make ordinary list request. It should return only the keys[1].
 	page1, err := client.ListObjects(ctx, &s3.ListObjectsInput{
 		Bucket: bucket,
@@ -54,4 +66,13 @@ func (s S300008HideDeleteMarkers) Run(ctx *Context) error {
 	}
 
 	return nil
+}
+
+func hasLatestDeleteMarker(markers []s3types.DeleteMarkerEntry, key string) bool {
+	for _, dm := range markers {
+		if aws.ToString(dm.Key) == key && aws.ToBool(dm.IsLatest) {
+			return true
+		}
+	}
+	return false
 }
