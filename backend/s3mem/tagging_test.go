@@ -195,8 +195,15 @@ func TestObjectTaggingMissing(t *testing.T) {
 func TestObjectTaggingVersions(t *testing.T) {
 	db, clock := taggingTestBackend(t)
 
-	// Written without versioning: the null version.
-	internal := putVersion(t, db, "k", "null version", nil)
+	// Written without versioning: the null version. It has an ID inside the
+	// backend, which no request finds it by.
+	if reported := putVersion(t, db, "k", "null version", nil); reported != "" {
+		t.Fatalf("the null version is reported with the version ID %q", reported)
+	}
+	internal := db.buckets["b"].object("k").data.versionID
+	if internal == "" {
+		t.Fatal("the null version has no internal ID")
+	}
 	assertTagging(t, db, "k", "", "", "")
 	assertTagging(t, db, "k", "null", "", "")
 	if _, _, err := db.GetObjectTagging("b", "k", internal); !gofakes3.HasErrorCode(err, gofakes3.ErrNoSuchVersion) {
@@ -250,7 +257,7 @@ func TestObjectTaggingVersions(t *testing.T) {
 	if got := list(); !reflect.DeepEqual(got, versions) {
 		t.Fatalf("tagging changed the versions:\nbefore: %+v\nafter:  %+v", versions, got)
 	}
-	for versionID, want := range map[gofakes3.VersionID]string{internal: "null version", v2: "v2", v3: "v3", "": "v3"} {
+	for versionID, want := range map[gofakes3.VersionID]string{"null": "null version", v2: "v2", v3: "v3", "": "v3"} {
 		obj, err := db.GetObjectVersion("b", "k", versionID, nil)
 		if err != nil {
 			t.Fatal(err)

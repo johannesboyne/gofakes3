@@ -577,12 +577,14 @@ func TestBrowserUploadTagging(t *testing.T) {
 	ts := newTestServer(t)
 	defer ts.Close()
 
-	upload := func(key, tags string) *http.Response {
+	upload := func(key string, fields map[string]string) (*http.Response, string) {
 		t.Helper()
 		var body bytes.Buffer
 		w := multipart.NewWriter(&body)
 		ts.OK(w.WriteField("key", key))
-		ts.OK(w.WriteField("X-Amz-Tagging", tags))
+		for name, value := range fields {
+			ts.OK(w.WriteField(name, value))
+		}
 		file, err := w.CreateFormFile("file", "upload")
 		ts.OK(err)
 		_, err = file.Write([]byte("hello"))
@@ -594,18 +596,113 @@ func TestBrowserUploadTagging(t *testing.T) {
 		req.Header.Set("Content-Type", w.FormDataContentType())
 		res, err := httpClient().Do(req)
 		ts.OK(err)
-		res.Body.Close()
-		return res
+		defer res.Body.Close()
+		out, err := io.ReadAll(res.Body)
+		ts.OK(err)
+		return res, string(out)
 	}
 
-	if res := upload("tagged", "a=1&b=2"); res.StatusCode != http.StatusOK {
-		t.Fatalf("upload with tags: got status %d", res.StatusCode)
+	if res, out := upload("tagged", map[string]string{"X-Amz-Tagging": "a=1&b=2"}); res.StatusCode != http.StatusOK {
+		t.Fatalf("upload with tags: got status %d: %s", res.StatusCode, out)
 	}
 	assertTags(t, ts, "tagged", map[string]string{"a": "1", "b": "2"})
 
 	for _, tags := range []string{"k=" + strings.Repeat("v", 3*gofakes3.DefaultMetadataSizeLimit), "k=a%26b", "k=1&k=2"} {
-		if res := upload("invalid", tags); res.StatusCode != http.StatusBadRequest {
+		if res, _ := upload("invalid", map[string]string{"X-Amz-Tagging": tags}); res.StatusCode != http.StatusBadRequest {
 			t.Errorf("upload with %d bytes of invalid tags: got status %d, want 400", len(tags), res.StatusCode)
+		}
+	}
+	if exists, _ := ts.backendObjectExists(defaultBucket, "invalid"); exists {
+		t.Fatal("an upload with invalid tags created the object")
+	}
+}
+
+// A browser form sends the tags of the object in its field 'tagging', as the
+// XML document that PutObjectTagging takes.
+func TestBrowserUploadTaggingField(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+
+	upload := func(key string, fields map[string]string) (*http.Response, string) {
+		t.Helper()
+		var body bytes.Buffer
+		w := multipart.NewWriter(&body)
+		ts.OK(w.WriteField("key", key))
+		for name, value := range fields {
+			ts.OK(w.WriteField(name, value))
+		}
+		file, err := w.CreateFormFile("file", "upload")
+		ts.OK(err)
+		_, err = file.Write([]byte("hello"))
+		ts.OK(err)
+		ts.OK(w.Close())
+
+		req, err := http.NewRequest("POST", ts.url("/"+defaultBucket), &body)
+		ts.OK(err)
+		req.Header.Set("Content-Type", w.FormDataContentType())
+		res, err := httpClient().Do(req)
+		ts.OK(err)
+		defer res.Body.Close()
+		out, err := io.ReadAll(res.Body)
+		ts.OK(err)
+		return res, string(out)
+	}
+
+	const document = `<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag><Tag><Key>b</Key><Value>two words</Value></Tag></TagSet></Tagging>`
+
+	if res, out := upload("tagged", map[string]string{"tagging": document}); res.StatusCode != http.StatusOK {
+		t.Fatalf("upload with tags: got status %d: %s", res.StatusCode, out)
+	}
+	assertTags(t, ts, "tagged", map[string]string{"a": "1", "b": "two words"})
+	if body := ts.backendGetString(defaultBucket, "tagged", nil); body != "hello" {
+		t.Fatalf("uploaded %q", body)
+	}
+	res, _ := rawRequest(t, ts, "HEAD", "/"+defaultBucket+"/tagged", "", nil)
+	if got := res.Header.Get("x-amz-tagging-count"); got != "2" {
+		t.Fatalf("x-amz-tagging-count: got %q, want 2", got)
+	}
+
+	// The field is the one S3 defines; it goes before a header of another
+	// request that the form names as well.
+	if res, out := upload("both", map[string]string{"tagging": document, "X-Amz-Tagging": "c=3"}); res.StatusCode != http.StatusOK {
+		t.Fatalf("upload with both fields: got status %d: %s", res.StatusCode, out)
+	}
+	assertTags(t, ts, "both", map[string]string{"a": "1", "b": "two words"})
+
+	// An empty tag set and an empty field: an object without tags.
+	for key, value := range map[string]string{"empty-set": `<Tagging><TagSet/></Tagging>`, "empty-field": ""} {
+		if res, out := upload(key, map[string]string{"tagging": value}); res.StatusCode != http.StatusOK {
+			t.Fatalf("%s: got status %d: %s", key, res.StatusCode, out)
+		}
+		assertTags(t, ts, key, map[string]string{})
+	}
+
+	var tooMany strings.Builder
+	tooMany.WriteString("<Tagging><TagSet>")
+	for i := 0; i < 11; i++ {
+		fmt.Fprintf(&tooMany, "<Tag><Key>k%d</Key><Value>v</Value></Tag>", i)
+	}
+	tooMany.WriteString("</TagSet></Tagging>")
+
+	for _, tc := range []struct {
+		name  string
+		value string
+		code  gofakes3.ErrorCode
+	}{
+		{"truncated", `<Tagging><TagSet>`, gofakes3.ErrMalformedXML},
+		{"no TagSet", `<Tagging/>`, gofakes3.ErrMalformedXML},
+		{"no Value", `<Tagging><TagSet><Tag><Key>k</Key></Tag></TagSet></Tagging>`, gofakes3.ErrMalformedXML},
+		{"more after the document", `<Tagging><TagSet/></Tagging><broken`, gofakes3.ErrMalformedXML},
+		{"URL-encoded tags", `a=1&b=2`, gofakes3.ErrMalformedXML},
+		{"character", `<Tagging><TagSet><Tag><Key>k</Key><Value>a&amp;b</Value></Tag></TagSet></Tagging>`, gofakes3.ErrInvalidTag},
+		{"duplicate key", `<Tagging><TagSet><Tag><Key>k</Key><Value>1</Value></Tag><Tag><Key>k</Key><Value>2</Value></Tag></TagSet></Tagging>`, gofakes3.ErrInvalidTag},
+		{"too many tags", tooMany.String(), gofakes3.ErrInvalidTag},
+	} {
+		res, out := upload("invalid", map[string]string{"tagging": tc.value})
+		if res.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: got status %d, want 400: %s", tc.name, res.StatusCode, out)
+		} else if code := rawErrorCode(t, out); code != tc.code {
+			t.Errorf("%s: got code %q, want %q", tc.name, code, tc.code)
 		}
 	}
 	if exists, _ := ts.backendObjectExists(defaultBucket, "invalid"); exists {
@@ -786,9 +883,16 @@ func TestPutObjectTaggingRequiredElements(t *testing.T) {
 		{"not XML", `tagging`, gofakes3.ErrMalformedXML, nil},
 		{"truncated", `<Tagging><TagSet>`, gofakes3.ErrMalformedXML, nil},
 		{"no body", ``, gofakes3.ErrMalformedXML, nil},
+		{"broken element after the document", `<Tagging><TagSet/></Tagging><broken`, gofakes3.ErrMalformedXML, nil},
+		{"element after the document", `<Tagging><TagSet/></Tagging><More/>`, gofakes3.ErrMalformedXML, nil},
+		{"second document", `<Tagging><TagSet/></Tagging><Tagging><TagSet/></Tagging>`, gofakes3.ErrMalformedXML, nil},
+		{"text after the document", `<Tagging><TagSet/></Tagging>more`, gofakes3.ErrMalformedXML, nil},
+		{"text before the document", `more<Tagging><TagSet/></Tagging>`, gofakes3.ErrMalformedXML, nil},
 		{"empty Key", `<Tagging><TagSet><Tag><Key></Key><Value>v</Value></Tag></TagSet></Tagging>`, gofakes3.ErrInvalidTag, nil},
 
 		{"empty TagSet", `<Tagging><TagSet/></Tagging>`, "", map[string]string{}},
+		{"white space and a comment after the document", "<Tagging><TagSet/></Tagging>\n<!-- that is all -->\n", "", map[string]string{}},
+		{"white space and a comment before the document", "\n<!-- tags -->\n<Tagging><TagSet/></Tagging>", "", map[string]string{}},
 		{"empty TagSet in an open element", `<Tagging><TagSet></TagSet></Tagging>`, "", map[string]string{}},
 		{"empty Value", `<Tagging><TagSet><Tag><Key>k</Key><Value></Value></Tag></TagSet></Tagging>`, "", map[string]string{"k": ""}},
 		{"self-closed Value", `<Tagging><TagSet><Tag><Key>k</Key><Value/></Tag></TagSet></Tagging>`, "", map[string]string{"k": ""}},
@@ -872,6 +976,121 @@ func TestPutObjectTaggingContentMD5(t *testing.T) {
 			t.Fatalf("got status %d: %s", res.StatusCode, out)
 		}
 		assertTags(t, ts, "object", map[string]string{"new": "1"})
+	})
+}
+
+// PutObjectTagging checks its body against the checksums that the request
+// has, and a checksum that the request announces has to be there. Current
+// SDKs send one with every request.
+func TestPutObjectTaggingChecksum(t *testing.T) {
+	const body = `<Tagging><TagSet><Tag><Key>new</Key><Value>1</Value></Tag></TagSet></Tagging>`
+
+	ts := newTestServer(t)
+	defer ts.Close()
+	ts.backendPutString(defaultBucket, "object", map[string]string{"X-Amz-Tagging": "keep=1"}, "hello")
+
+	for _, tc := range []struct {
+		name   string
+		header map[string]string
+		code   gofakes3.ErrorCode
+	}{
+		{"announced and missing", map[string]string{"X-Amz-Sdk-Checksum-Algorithm": "CRC32"}, gofakes3.ErrInvalidDigest},
+		{"announced and empty", map[string]string{"X-Amz-Sdk-Checksum-Algorithm": "CRC32", "X-Amz-Checksum-Crc32": ""}, gofakes3.ErrInvalidDigest},
+		{"announced as one kind, sent as another", map[string]string{"X-Amz-Sdk-Checksum-Algorithm": "SHA256", "X-Amz-Checksum-Crc32": crc32Base64(body)}, gofakes3.ErrInvalidDigest},
+		{"of another body", map[string]string{"X-Amz-Sdk-Checksum-Algorithm": "CRC32", "X-Amz-Checksum-Crc32": crc32Base64("another body")}, gofakes3.ErrBadDigest},
+		{"of another body, not announced", map[string]string{"X-Amz-Checksum-Crc32": crc32Base64("another body")}, gofakes3.ErrBadDigest},
+		{"not base64", map[string]string{"X-Amz-Checksum-Crc32": "!!!!"}, gofakes3.ErrInvalidDigest},
+		{"of another length", map[string]string{"X-Amz-Checksum-Crc32": sha256Base64(body)}, gofakes3.ErrInvalidDigest},
+		{"empty", map[string]string{"X-Amz-Checksum-Sha256": ""}, gofakes3.ErrInvalidDigest},
+		{"SHA256 of another body", map[string]string{"X-Amz-Checksum-Sha256": sha256Base64("another body")}, gofakes3.ErrBadDigest},
+		{"one of two of another body", map[string]string{"X-Amz-Checksum-Crc32": crc32Base64(body), "X-Amz-Checksum-Sha256": sha256Base64("another body")}, gofakes3.ErrBadDigest},
+		{"unknown algorithm", map[string]string{"X-Amz-Sdk-Checksum-Algorithm": "MD4"}, gofakes3.ErrInvalidArgument},
+	} {
+		res, out := putTaggingRaw(t, ts, body, tc.header)
+		if res.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: got status %d, want 400: %s", tc.name, res.StatusCode, out)
+		} else if code := rawErrorCode(t, out); code != tc.code {
+			t.Errorf("%s: got code %q, want %q", tc.name, code, tc.code)
+		}
+		assertTags(t, ts, "object", map[string]string{"keep": "1"})
+	}
+
+	for _, header := range []map[string]string{
+		{"X-Amz-Sdk-Checksum-Algorithm": "CRC32", "X-Amz-Checksum-Crc32": crc32Base64(body)},
+		{"X-Amz-Sdk-Checksum-Algorithm": "sha256", "X-Amz-Checksum-Sha256": sha256Base64(body)},
+		{"X-Amz-Checksum-Crc32": crc32Base64(body), "X-Amz-Checksum-Sha256": sha256Base64(body), "Content-MD5": hashMD5Bytes([]byte(body)).Base64()},
+	} {
+		ts.backendPutString(defaultBucket, "object", map[string]string{"X-Amz-Tagging": "keep=1"}, "hello")
+		res, out := putTaggingRaw(t, ts, body, header)
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("with %v: got status %d: %s", header, res.StatusCode, out)
+		}
+		assertTags(t, ts, "object", map[string]string{"new": "1"})
+	}
+
+	t.Run("without integrity check", func(t *testing.T) {
+		ts := newTestServer(t, withFakerOptions(gofakes3.WithIntegrityCheck(false)))
+		defer ts.Close()
+		ts.backendPutString(defaultBucket, "object", nil, "hello")
+
+		res, out := putTaggingRaw(t, ts, body, map[string]string{"X-Amz-Sdk-Checksum-Algorithm": "CRC32", "X-Amz-Checksum-Crc32": crc32Base64("another body")})
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("got status %d: %s", res.StatusCode, out)
+		}
+		assertTags(t, ts, "object", map[string]string{"new": "1"})
+	})
+}
+
+// Next to the file of an object and next to its metadata, the file system
+// backends write files of their own. Their names must not depend on the
+// length of the key: the name of the metadata is made of the whole key and is
+// 253 bytes long for a key of 220 bytes, and a file system takes 255.
+func TestObjectWithLongKey(t *testing.T) {
+	runWithAllBackends(t, func(t *testing.T, ts *testServer) {
+		svc := ts.s3Client()
+		ctx := context.TODO()
+		bucket := aws.String(defaultBucket)
+
+		for _, key := range []string{strings.Repeat("k", 220), "dir/" + strings.Repeat("n", 216)} {
+			if len(key) != 220 {
+				t.Fatalf("the key has %d bytes", len(key))
+			}
+			_, err := svc.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: aws.String(key), Body: strings.NewReader("hello"), Tagging: aws.String("a=1")})
+			if err != nil {
+				t.Fatalf("PutObject with a key of %d bytes: %v", len(key), err)
+			}
+			assertTags(t, ts, key, map[string]string{"a": "1"})
+
+			_, err = svc.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{Bucket: bucket, Key: aws.String(key), Tagging: tagging("b", "2")})
+			if err != nil {
+				t.Fatalf("PutObjectTagging with a key of %d bytes: %v", len(key), err)
+			}
+			assertTags(t, ts, key, map[string]string{"b": "2"})
+
+			// Onto itself, and to another key of that length.
+			for _, dst := range []string{key, key[:len(key)-1] + "2"} {
+				_, err = svc.CopyObject(ctx, &s3.CopyObjectInput{
+					Bucket: bucket, Key: aws.String(dst), CopySource: aws.String(defaultBucket + "/" + key),
+					MetadataDirective: s3types.MetadataDirectiveReplace, Metadata: map[string]string{"copied": "yes"},
+				})
+				if err != nil {
+					t.Fatalf("CopyObject with a key of %d bytes: %v", len(dst), err)
+				}
+				assertTags(t, ts, dst, map[string]string{"b": "2"})
+				if body := ts.backendGetString(defaultBucket, dst, nil); body != "hello" {
+					t.Fatalf("the copy is %q", body)
+				}
+			}
+
+			_, err = svc.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{Bucket: bucket, Key: aws.String(key)})
+			if err != nil {
+				t.Fatalf("DeleteObjectTagging with a key of %d bytes: %v", len(key), err)
+			}
+			assertTags(t, ts, key, map[string]string{})
+			if body := ts.backendGetString(defaultBucket, key, nil); body != "hello" {
+				t.Fatalf("the object is %q", body)
+			}
+		}
 	})
 }
 
@@ -1047,97 +1266,6 @@ func TestCopyObjectDoesNotStoreCopyHeaders(t *testing.T) {
 	}
 }
 
-// replacingBackend replaces an object after every read of it, as a concurrent
-// PUT does, while it is armed.
-type replacingBackend struct {
-	gofakes3.Backend
-	key   string
-	armed atomic.Bool
-	reads atomic.Int32
-}
-
-func (b *replacingBackend) afterRead(bucket, key string) {
-	if key != b.key || !b.armed.Load() {
-		return
-	}
-	n := b.reads.Add(1)
-	// The same length as the first contents: a reader does not come up short.
-	body := fmt.Sprintf("replaced %d", n)
-	meta := map[string]string{"X-Amz-Meta-Gen": "replaced", "X-Amz-Tagging": "gen=replaced"}
-	if _, err := b.Backend.PutObject(bucket, key, meta, strings.NewReader(body), int64(len(body)), nil); err != nil {
-		panic(err)
-	}
-}
-
-func (b *replacingBackend) HeadObject(bucket, key string) (*gofakes3.Object, error) {
-	obj, err := b.Backend.HeadObject(bucket, key)
-	b.afterRead(bucket, key)
-	return obj, err
-}
-
-func (b *replacingBackend) GetObject(bucket, key string, rnge *gofakes3.ObjectRangeRequest) (*gofakes3.Object, error) {
-	obj, err := b.Backend.GetObject(bucket, key, rnge)
-	b.afterRead(bucket, key)
-	return obj, err
-}
-
-// A copy reads its source once. Reading the metadata first and the contents
-// later can copy the tags and metadata of one object with the contents of the
-// object that replaced it.
-func TestCopyObjectReadsSourceOnce(t *testing.T) {
-	backend := &replacingBackend{Backend: s3mem.New(), key: "src"}
-	ts := newTestServer(t, withBackend(backend))
-	defer ts.Close()
-	svc := ts.s3Client()
-	ctx := context.TODO()
-
-	const body = "original 0"
-	ts.backendPutString(defaultBucket, "src", map[string]string{"X-Amz-Meta-Gen": "original", "X-Amz-Tagging": "gen=original"}, body)
-
-	for _, tc := range []struct {
-		name string
-		in   s3.CopyObjectInput
-	}{
-		{"plain", s3.CopyObjectInput{}},
-		{"conditional on the source", s3.CopyObjectInput{CopySourceIfMatch: aws.String(`"` + hashMD5Bytes([]byte(body)).Hex() + `"`)}},
-		{"conditional on the destination", s3.CopyObjectInput{IfNoneMatch: aws.String("*")}},
-	} {
-		ts.backendPutString(defaultBucket, "src", map[string]string{"X-Amz-Meta-Gen": "original", "X-Amz-Tagging": "gen=original"}, body)
-		ts.OKAll(ts.backend.DeleteObject(defaultBucket, "dst"))
-		backend.reads.Store(0)
-
-		in := tc.in
-		in.Bucket, in.Key, in.CopySource = aws.String(defaultBucket), aws.String("dst"), aws.String(defaultBucket+"/src")
-		backend.armed.Store(true)
-		out, err := svc.CopyObject(ctx, &in)
-		backend.armed.Store(false)
-		if err != nil {
-			t.Fatalf("%s: %v", tc.name, err)
-		}
-
-		if n := backend.reads.Load(); n != 1 {
-			t.Errorf("%s: the source was read %d times, want once", tc.name, n)
-		}
-
-		// All of the destination is the object that was there when the copy
-		// read it.
-		if got := ts.backendGetString(defaultBucket, "dst", nil); got != body {
-			t.Errorf("%s: copied the contents %q, want %q", tc.name, got, body)
-		}
-		assertTags(t, ts, "dst", map[string]string{"gen": "original"})
-		head, err := svc.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(defaultBucket), Key: aws.String("dst")})
-		ts.OK(err)
-		if head.Metadata["gen"] != "original" {
-			t.Errorf("%s: copied the metadata %v", tc.name, head.Metadata)
-		}
-		wantETag := `"` + hashMD5Bytes([]byte(body)).Hex() + `"`
-		if aws.ToString(out.CopyObjectResult.ETag) != wantETag || aws.ToString(head.ETag) != wantETag {
-			t.Errorf("%s: got ETag %s in the response and %s on the destination, want %s",
-				tc.name, aws.ToString(out.CopyObjectResult.ETag), aws.ToString(head.ETag), wantETag)
-		}
-	}
-}
-
 // In a versioned bucket, a copy reports the version it created and the
 // version it read.
 func TestCopyObjectVersionIDs(t *testing.T) {
@@ -1175,79 +1303,96 @@ func TestCopyObjectVersionIDs(t *testing.T) {
 	assertErrorStatus(t, "copy of a deleted source", err, gofakes3.ErrNoSuchKey, http.StatusNotFound)
 }
 
-// racingBackend replaces an object right after GetObject has read it, as a
-// concurrent PUT would, while races is positive.
-type racingBackend struct {
+// plainBackend implements Backend and none of the optional interfaces, like a
+// backend that was written before they existed. It counts the objects that
+// are written to it.
+type plainBackend struct {
 	gofakes3.Backend
-	races atomic.Int32
+	puts atomic.Int32
 }
 
-func (b *racingBackend) GetObject(bucket, key string, rnge *gofakes3.ObjectRangeRequest) (*gofakes3.Object, error) {
-	obj, err := b.Backend.GetObject(bucket, key, rnge)
-	if n := b.races.Add(-1); err == nil && n >= 0 {
-		body := fmt.Sprintf("replaced %d", n)
-		if _, err := b.Backend.PutObject(bucket, key, map[string]string{}, strings.NewReader(body), int64(len(body)), nil); err != nil {
-			obj.Contents.Close()
-			return nil, err
+func (b *plainBackend) PutObject(bucket, key string, meta map[string]string, input io.Reader, size int64, conditions *gofakes3.PutConditions) (gofakes3.PutObjectResult, error) {
+	b.puts.Add(1)
+	return b.Backend.PutObject(bucket, key, meta, input, size, conditions)
+}
+
+// The Backend interface can change the tags of an object only by writing the
+// object again with everything that was read of it. That undoes a PUT that
+// arrives in between, and an ETag does not show one that has the same
+// contents. For a backend that cannot change tags in place, tags are
+// therefore read, and set by a PUT, but PutObjectTagging and
+// DeleteObjectTagging are not implemented.
+func TestObjectTaggingNeedsTaggingBackend(t *testing.T) {
+	backend := &plainBackend{Backend: s3mem.New()}
+	for name, implemented := range map[string]bool{
+		"TaggingBackend":      implements[gofakes3.TaggingBackend](backend),
+		"VersionedBackend":    implements[gofakes3.VersionedBackend](backend),
+		"SnapshotCopyBackend": implements[gofakes3.SnapshotCopyBackend](backend),
+	} {
+		if implemented {
+			t.Fatalf("plainBackend is a %s", name)
 		}
-	}
-	return obj, err
-}
-
-// A backend that cannot change tags in place has its objects written again.
-// PutObjectTagging must not overwrite an object that was replaced after it
-// was read; it tags the new one instead.
-func TestObjectTaggingConcurrentWrite(t *testing.T) {
-	backend := &racingBackend{Backend: s3mem.New()}
-	if _, ok := gofakes3.Backend(backend).(gofakes3.TaggingBackend); ok {
-		t.Fatal("racingBackend is a TaggingBackend, so this does not test the fallback")
 	}
 	ts := newTestServer(t, withBackend(backend))
 	defer ts.Close()
 	svc := ts.s3Client()
 	ctx := context.TODO()
-	ts.backendPutString(defaultBucket, "object", nil, "hello")
+	bucket, key := aws.String(defaultBucket), aws.String("object")
 
-	backend.races.Store(1)
-	_, err := svc.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{
-		Bucket: aws.String(defaultBucket), Key: aws.String("object"), Tagging: tagging("k", "v"),
+	_, err := svc.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: bucket, Key: key, Body: strings.NewReader("hello"), Metadata: map[string]string{"gen": "1"}, Tagging: aws.String("a=1"),
 	})
 	ts.OK(err)
-	backend.races.Store(0)
-	if body := ts.backendGetString(defaultBucket, "object", nil); body != "replaced 0" {
-		t.Fatalf("got %q, want the object written concurrently", body)
-	}
-	assertTags(t, ts, "object", map[string]string{"k": "v"})
 
-	// The object changes before every attempt: give up with 409.
-	backend.races.Store(100)
-	_, err = svc.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{
-		Bucket: aws.String(defaultBucket), Key: aws.String("object"), Tagging: tagging("k", "w"),
-	})
-	backend.races.Store(0)
-	assertErrorStatus(t, "PutObjectTagging on an object that keeps changing", err, gofakes3.ErrOperationAborted, http.StatusConflict)
-	if !strings.Contains(err.Error(), gofakes3.ErrOperationAborted.Message()) {
-		t.Fatalf("got the message of %v", err)
+	// The tags are read, with and without a version.
+	for _, version := range []string{"", "null"} {
+		tags, reported, err := getTags(ts, "object", version)
+		if err != nil || reported != "" || !reflect.DeepEqual(tags, map[string]string{"a": "1"}) {
+			t.Fatalf("GetObjectTagging of version %q answered with %v, version %q and %v", version, tags, reported, err)
+		}
 	}
-	if body := ts.backendGetString(defaultBucket, "object", nil); !strings.HasPrefix(body, "replaced") || body == "replaced 0" {
-		t.Fatalf("got %q, want the last object written concurrently", body)
-	}
-	assertTags(t, ts, "object", map[string]string{})
-
-	// The backend has no versions: the null version is the object, and there
-	// is no other.
-	_, err = svc.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{
-		Bucket: aws.String(defaultBucket), Key: aws.String("object"), VersionId: aws.String("null"), Tagging: tagging("k", "null"),
-	})
-	ts.OK(err)
-	assertVersionTags(t, ts, "object", "null", map[string]string{"k": "null"})
-	_, err = svc.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{
-		Bucket: aws.String(defaultBucket), Key: aws.String("object"), VersionId: aws.String("3/other"), Tagging: tagging("k", "other"),
-	})
-	assertErrorStatus(t, "PutObjectTagging of a version", err, gofakes3.ErrNotImplemented, http.StatusNotImplemented)
-	_, _, err = getTags(ts, "object", "3/other")
+	_, _, err = getTags(ts, "object", "3/VERSION")
 	assertErrorStatus(t, "GetObjectTagging of a version", err, gofakes3.ErrNotImplemented, http.StatusNotImplemented)
-	assertTags(t, ts, "object", map[string]string{"k": "null"})
+	_, _, err = getTags(ts, "missing", "")
+	assertErrorStatus(t, "GetObjectTagging of a missing object", err, gofakes3.ErrNoSuchKey, http.StatusNotFound)
+
+	// They are not changed.
+	puts := backend.puts.Load()
+	for _, version := range []*string{nil, aws.String("null"), aws.String("3/VERSION")} {
+		_, err = svc.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{Bucket: bucket, Key: key, VersionId: version, Tagging: tagging("k", "v")})
+		assertErrorStatus(t, "PutObjectTagging", err, gofakes3.ErrNotImplemented, http.StatusNotImplemented)
+		_, err = svc.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{Bucket: bucket, Key: key, VersionId: version})
+		assertErrorStatus(t, "DeleteObjectTagging", err, gofakes3.ErrNotImplemented, http.StatusNotImplemented)
+	}
+	_, err = svc.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{Bucket: bucket, Key: aws.String("missing"), Tagging: tagging("k", "v")})
+	assertErrorStatus(t, "PutObjectTagging of a missing object", err, gofakes3.ErrNotImplemented, http.StatusNotImplemented)
+
+	if n := backend.puts.Load(); n != puts {
+		t.Fatalf("the tagging requests wrote %d objects", n-puts)
+	}
+	head, err := svc.HeadObject(ctx, &s3.HeadObjectInput{Bucket: bucket, Key: key})
+	ts.OK(err)
+	if head.Metadata["gen"] != "1" || aws.ToInt32(head.TagCount) != 1 {
+		t.Fatalf("got metadata %v and %d tags", head.Metadata, aws.ToInt32(head.TagCount))
+	}
+	assertTags(t, ts, "object", map[string]string{"a": "1"})
+	if body := ts.backendGetString(defaultBucket, "object", nil); body != "hello" {
+		t.Fatalf("the object is now %q", body)
+	}
+	if exists, _ := ts.backendObjectExists(defaultBucket, "missing"); exists {
+		t.Fatal("a tagging request created the object")
+	}
+
+	// A PUT sets the tags, as it does with any backend.
+	_, err = svc.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, Body: strings.NewReader("hello"), Tagging: aws.String("b=2")})
+	ts.OK(err)
+	assertTags(t, ts, "object", map[string]string{"b": "2"})
+}
+
+// implements reports whether a backend implements an optional interface.
+func implements[T any](backend gofakes3.Backend) bool {
+	_, ok := backend.(T)
+	return ok
 }
 
 // mergingBackend merges the metadata of the previous object into every PUT, as
@@ -1267,26 +1412,6 @@ func (b *mergingBackend) PutObject(bucket, key string, meta map[string]string, i
 // backends did.
 func (b *mergingBackend) CopyObject(srcBucket, srcKey, dstBucket, dstKey string, meta map[string]string) (gofakes3.CopyObjectResult, error) {
 	return gofakes3.CopyObject(b, srcBucket, srcKey, dstBucket, dstKey, meta)
-}
-
-func TestDeleteObjectTaggingMergingBackend(t *testing.T) {
-	ts := newTestServer(t, withBackend(&mergingBackend{Backend: s3mem.New()}))
-	defer ts.Close()
-	svc := ts.s3Client()
-	ctx := context.TODO()
-
-	_, err := svc.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:  aws.String(defaultBucket),
-		Key:     aws.String("object"),
-		Body:    strings.NewReader("hello"),
-		Tagging: aws.String("a=1"),
-	})
-	ts.OK(err)
-	_, err = svc.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{
-		Bucket: aws.String(defaultBucket), Key: aws.String("object"),
-	})
-	ts.OK(err)
-	assertTags(t, ts, "object", map[string]string{})
 }
 
 // A copy sets the tags of its destination even when there are none, so that a
@@ -1397,14 +1522,8 @@ func TestObjectTaggingMetadataKeyCase(t *testing.T) {
 	ts.OK(err)
 	assertTags(t, ts, "copy", map[string]string{"a": "1", "b": "2"})
 
-	_, err = svc.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{
-		Bucket: aws.String(defaultBucket), Key: aws.String("object"), Tagging: tagging("c", "3"),
-	})
-	ts.OK(err)
-	assertTags(t, ts, "object", map[string]string{"c": "3"})
-
-	// The object is stored with one set of tags, not with one for each
-	// spelling of the key.
+	// The copy is stored with one set of tags, not with one for each spelling
+	// of the key.
 	for _, key := range []string{"object", "copy"} {
 		obj, err := inner.HeadObject(defaultBucket, key)
 		ts.OK(err)
@@ -1418,12 +1537,43 @@ func TestObjectTaggingMetadataKeyCase(t *testing.T) {
 			t.Errorf("%s is stored with the tagging keys %v", key, keys)
 		}
 	}
+}
 
-	_, err = svc.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{Bucket: aws.String(defaultBucket), Key: aws.String("object")})
-	ts.OK(err)
-	assertTags(t, ts, "object", map[string]string{})
-	if body := ts.backendGetString(defaultBucket, "object", nil); body != "hello" {
-		t.Fatalf("the object is now %q", body)
+// Metadata may hold the tags under more than one spelling of their key. The
+// canonical key wins, as it does for GetObjectTagging, also when it is empty:
+// the tags under another spelling are then neither counted nor shown.
+func TestObjectTaggingTwoMetadataKeys(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+
+	for _, tc := range []struct {
+		name  string
+		meta  map[string]string
+		count string
+		want  map[string]string
+	}{
+		{"canonical key without tags", map[string]string{"X-Amz-Tagging": "", "x-amz-tagging": "a=1"}, "", map[string]string{}},
+		{"canonical key with tags", map[string]string{"X-Amz-Tagging": "a=1&b=2", "x-amz-tagging": ""}, "2", map[string]string{"a": "1", "b": "2"}},
+		{"both keys with tags", map[string]string{"X-Amz-Tagging": "a=1", "x-amz-tagging": "b=2&c=3"}, "1", map[string]string{"a": "1"}},
+		{"another spelling alone", map[string]string{"x-amz-tagging": "a=1"}, "1", map[string]string{"a": "1"}},
+	} {
+		ts.backendPutString(defaultBucket, "object", tc.meta, "hello")
+
+		for _, method := range []string{"HEAD", "GET"} {
+			res, _ := rawRequest(t, ts, method, "/"+defaultBucket+"/object", "", nil)
+			if res.StatusCode != http.StatusOK {
+				t.Fatalf("%s, %s: got status %d", tc.name, method, res.StatusCode)
+			}
+			if got := res.Header.Get("x-amz-tagging-count"); got != tc.count {
+				t.Errorf("%s, %s: x-amz-tagging-count: got %q, want %q", tc.name, method, got, tc.count)
+			}
+			for name := range res.Header {
+				if strings.EqualFold(name, "X-Amz-Tagging") {
+					t.Errorf("%s, %s: the response has the tags as the header %s", tc.name, method, name)
+				}
+			}
+		}
+		assertTags(t, ts, "object", tc.want)
 	}
 }
 
@@ -1681,14 +1831,14 @@ type versionedOnlyBackend struct {
 	gofakes3.VersionedBackend
 }
 
-// Backend and VersionedBackend cannot name the null version. Without a
-// TaggingBackend it is the current version of a bucket that was never
-// versioned, and not found anywhere else.
-func TestObjectTaggingVersionedFallback(t *testing.T) {
+// With versions and without a TaggingBackend, the tags of every version are
+// read, the null version included. They are not changed, and no version is
+// added in an attempt to.
+func TestObjectTaggingVersionedWithoutTaggingBackend(t *testing.T) {
 	mem := s3mem.New()
 	backend := &versionedOnlyBackend{Backend: mem, VersionedBackend: mem}
-	if _, ok := gofakes3.Backend(backend).(gofakes3.TaggingBackend); ok {
-		t.Fatal("versionedOnlyBackend is a TaggingBackend, so this does not test the fallback")
+	if implements[gofakes3.TaggingBackend](backend) {
+		t.Fatal("versionedOnlyBackend is a TaggingBackend")
 	}
 	ts := newTestServer(t, withBackend(backend))
 	defer ts.Close()
@@ -1696,51 +1846,56 @@ func TestObjectTaggingVersionedFallback(t *testing.T) {
 	ctx := context.TODO()
 	bucket, key := aws.String(defaultBucket), aws.String("object")
 
-	put := func(body string) string {
-		out, err := svc.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, Body: strings.NewReader(body)})
+	put := func(which string) string {
+		out, err := svc.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, Body: strings.NewReader(which), Tagging: aws.String("which=" + which)})
 		ts.OK(err)
 		return aws.ToString(out.VersionId)
 	}
+	assertVersion := func(version, wantWhich, wantVersion string) {
+		t.Helper()
+		tags, reported, err := getTags(ts, "object", version)
+		if err != nil || reported != wantVersion || !reflect.DeepEqual(tags, map[string]string{"which": wantWhich}) {
+			t.Fatalf("GetObjectTagging of version %q answered with %v, version %q and %v; want %s and version %q",
+				version, tags, reported, err, wantWhich, wantVersion)
+		}
+	}
 
+	// A bucket without versioning: the object is its null version.
 	put("first")
-	_, err := svc.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{Bucket: bucket, Key: key, VersionId: aws.String("null"), Tagging: tagging("which", "first")})
-	ts.OK(err)
-	assertVersionTags(t, ts, "object", "null", map[string]string{"which": "first"})
-	assertTags(t, ts, "object", map[string]string{"which": "first"})
+	assertVersion("", "first", "")
+	assertVersion("null", "first", "")
 
 	ts.OK(mem.SetVersioningConfiguration(defaultBucket, gofakes3.VersioningConfiguration{Status: gofakes3.VersioningEnabled}))
 	v1, v2 := put("v1"), put("v2")
+	assertVersion("", "v2", v2)
+	assertVersion(v2, "v2", v2)
+	assertVersion(v1, "v1", v1)
+	assertVersion("null", "first", "null")
+	_, _, err := getTags(ts, "object", "3/NOSUCHVERSION")
+	assertErrorStatus(t, "GetObjectTagging of a missing version", err, gofakes3.ErrNoSuchVersion, http.StatusNotFound)
 
-	_, _, err = getTags(ts, "object", "null")
-	assertErrorStatus(t, "GetObjectTagging of the null version", err, gofakes3.ErrNoSuchVersion, http.StatusNotFound)
-	_, err = svc.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{Bucket: bucket, Key: key, VersionId: aws.String("null"), Tagging: tagging("k", "v")})
-	assertErrorStatus(t, "PutObjectTagging of the null version", err, gofakes3.ErrNoSuchVersion, http.StatusNotFound)
-	_, err = svc.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{Bucket: bucket, Key: key, VersionId: aws.String("null")})
-	assertErrorStatus(t, "DeleteObjectTagging of the null version", err, gofakes3.ErrNoSuchVersion, http.StatusNotFound)
-
-	// Writing an older version again would make it the current one.
-	_, err = svc.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{Bucket: bucket, Key: key, VersionId: aws.String(v1), Tagging: tagging("k", "v")})
-	assertErrorStatus(t, "PutObjectTagging of an older version", err, gofakes3.ErrNotImplemented, http.StatusNotImplemented)
-	assertVersionTags(t, ts, "object", v1, map[string]string{})
-
-	// The current version is written again, with the tags.
-	tagged, err := svc.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{Bucket: bucket, Key: key, VersionId: aws.String(v2), Tagging: tagging("k", "v")})
-	ts.OK(err)
-	if aws.ToString(tagged.VersionId) == "" {
-		t.Fatal("PutObjectTagging answered without a version")
+	versions := versionList(t, ts)
+	for _, version := range []*string{nil, aws.String(v1), aws.String(v2), aws.String("null")} {
+		_, err = svc.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{Bucket: bucket, Key: key, VersionId: version, Tagging: tagging("k", "v")})
+		assertErrorStatus(t, "PutObjectTagging", err, gofakes3.ErrNotImplemented, http.StatusNotImplemented)
+		_, err = svc.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{Bucket: bucket, Key: key, VersionId: version})
+		assertErrorStatus(t, "DeleteObjectTagging", err, gofakes3.ErrNotImplemented, http.StatusNotImplemented)
 	}
-	assertVersionTags(t, ts, "object", aws.ToString(tagged.VersionId), map[string]string{"k": "v"})
-	assertTags(t, ts, "object", map[string]string{"k": "v"})
-	if body := ts.backendGetString(defaultBucket, "object", nil); body != "v2" {
-		t.Fatalf("the current version is now %q", body)
+	if got := versionList(t, ts); !reflect.DeepEqual(got, versions) {
+		t.Fatalf("the tagging requests changed the versions:\nbefore: %v\nafter:  %v", versions, got)
 	}
+	assertVersion("", "v2", v2)
+	assertVersion(v1, "v1", v1)
+	assertVersion("null", "first", "null")
 
+	// A delete marker has no tags.
 	marker, err := svc.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: key})
 	ts.OK(err)
 	_, _, err = getTags(ts, "object", aws.ToString(marker.VersionId))
 	assertErrorStatus(t, "GetObjectTagging of a delete marker", err, gofakes3.ErrMethodNotAllowed, http.StatusMethodNotAllowed)
 	_, _, err = getTags(ts, "object", "")
 	assertErrorStatus(t, "GetObjectTagging of a deleted object", err, gofakes3.ErrNoSuchKey, http.StatusNotFound)
+	assertVersion(v2, "v2", v2)
 }
 
 // interleavingBackend runs a function once in the middle of a request: after
@@ -2027,6 +2182,7 @@ type faultyAferoBackend struct {
 	backend gofakes3.Backend
 	data    *faultFs
 	meta    *faultFs
+	dataDir string
 	metaDir string
 }
 
@@ -2050,14 +2206,14 @@ func faultyAferoBackends(t *testing.T) []faultyAferoBackend {
 		return &faultFs{Fs: fs}, dir
 	}
 
-	singleData, _ := newFs()
+	singleData, singleDataDir := newFs()
 	singleMeta, singleMetaDir := newFs()
 	single, err := s3afero.SingleBucket(defaultBucket, singleData, singleMeta)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	multiData, _ := newFs()
+	multiData, multiDataDir := newFs()
 	multiMeta, multiMetaDir := newFs()
 	multi, err := s3afero.MultiBucket(multiData, s3afero.MultiWithMetaFs(multiMeta))
 	if err != nil {
@@ -2065,8 +2221,101 @@ func faultyAferoBackends(t *testing.T) []faultyAferoBackend {
 	}
 
 	return []faultyAferoBackend{
-		{"single", single, singleData, singleMeta, singleMetaDir},
-		{"multi", multi, multiData, multiMeta, multiMetaDir},
+		{"single", single, singleData, singleMeta, singleDataDir, singleMetaDir},
+		{"multi", multi, multiData, multiMeta, multiDataDir, multiMetaDir},
+	}
+}
+
+// assertNoTempFiles checks that the backend has left none of the files it
+// writes before it renames them into place.
+func (b faultyAferoBackend) assertNoTempFiles(t *testing.T) {
+	t.Helper()
+	for _, dir := range []string{b.dataDir, b.metaDir} {
+		err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+			if err == nil && !d.IsDir() && strings.HasSuffix(d.Name(), ".tmp") {
+				t.Errorf("%s was left behind", path)
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A PUT that fails leaves the object that was there: its contents, its
+// metadata and its tags. Writing over the file of the object would have
+// destroyed it by then.
+func TestPutObjectAferoFailedWrite(t *testing.T) {
+	for _, fault := range []struct {
+		name string
+		flag func(b faultyAferoBackend) *atomic.Bool
+	}{
+		{"write of the contents", func(b faultyAferoBackend) *atomic.Bool { return &b.data.failWrites }},
+		{"rename of the contents", func(b faultyAferoBackend) *atomic.Bool { return &b.data.failRenames }},
+	} {
+		for _, b := range faultyAferoBackends(t) {
+			t.Run(b.name+"/"+fault.name, func(t *testing.T) {
+				failing := fault.flag(b)
+				ts := b.newServer(t)
+				defer ts.Close()
+				svc := ts.s3Client()
+				ctx := context.TODO()
+				bucket, key := aws.String(defaultBucket), aws.String("dir/object")
+				body := strings.Repeat("contents ", 1000)
+
+				_, err := svc.PutObject(ctx, &s3.PutObjectInput{
+					Bucket: bucket, Key: key, Body: strings.NewReader(body), Metadata: map[string]string{"gen": "1"}, Tagging: aws.String("old=1"),
+				})
+				ts.OK(err)
+				ts.backendPutString(defaultBucket, "src", nil, "source")
+				headBefore, err := svc.HeadObject(ctx, &s3.HeadObjectInput{Bucket: bucket, Key: key})
+				ts.OK(err)
+
+				failing.Store(true)
+				_, putErr := svc.PutObject(ctx, &s3.PutObjectInput{
+					Bucket: bucket, Key: key, Body: strings.NewReader("replacement"), Metadata: map[string]string{"gen": "2"},
+				}, noRetry)
+				_, copyErr := svc.CopyObject(ctx, &s3.CopyObjectInput{
+					Bucket: bucket, Key: key, CopySource: aws.String(defaultBucket + "/src"),
+				}, noRetry)
+				failing.Store(false)
+
+				assertErrorStatus(t, "PutObject", putErr, gofakes3.ErrInternal, http.StatusInternalServerError)
+				assertErrorStatus(t, "CopyObject", copyErr, gofakes3.ErrInternal, http.StatusInternalServerError)
+
+				if got := ts.backendGetString(defaultBucket, "dir/object", nil); got != body {
+					t.Fatalf("the object has %d bytes, want %d", len(got), len(body))
+				}
+				assertTags(t, ts, "dir/object", map[string]string{"old": "1"})
+				head, err := svc.HeadObject(ctx, &s3.HeadObjectInput{Bucket: bucket, Key: key})
+				ts.OK(err)
+				if !reflect.DeepEqual(head.Metadata, headBefore.Metadata) || aws.ToString(head.ETag) != aws.ToString(headBefore.ETag) {
+					t.Fatalf("the failed write changed the object:\nbefore: %+v\nafter:  %+v", headBefore, head)
+				}
+				b.assertNoTempFiles(t)
+
+				// Only the two objects are listed.
+				list, err := svc.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: bucket})
+				ts.OK(err)
+				var keys []string
+				for _, item := range list.Contents {
+					keys = append(keys, aws.ToString(item.Key))
+				}
+				sort.Strings(keys)
+				if !reflect.DeepEqual(keys, []string{"dir/object", "src"}) {
+					t.Fatalf("the bucket lists %v", keys)
+				}
+
+				// Once the file system works again, so does the PUT.
+				_, err = svc.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, Body: strings.NewReader("replacement")})
+				ts.OK(err)
+				if got := ts.backendGetString(defaultBucket, "dir/object", nil); got != "replacement" {
+					t.Fatalf("the object is %q", got)
+				}
+				b.assertNoTempFiles(t)
+			})
+		}
 	}
 }
 

@@ -1,6 +1,7 @@
 package s3afero
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"hash/fnv"
@@ -19,11 +20,6 @@ type Metadata struct {
 	Hash    []byte
 	Meta    map[string]string
 }
-
-// metaTempSuffix ends the name of the file that saveMeta writes before it
-// renames it into place. Metadata file names end in a hash, so the two cannot
-// be confused.
-const metaTempSuffix = ".tmp"
 
 type metaPath struct {
 	bucket string
@@ -107,11 +103,9 @@ func (ms *metaStore) loadMeta(bucket string, object string, size int64, mtime ti
 	return &meta, nil
 }
 
-// saveMeta stores the metadata of an object. It writes a sibling file and
-// renames that over the stored metadata, so a write that fails or stops
+// saveMeta stores the metadata of an object. It writes a new file next to the
+// stored metadata and renames it over that, so a write that fails or stops
 // halfway leaves the previous metadata as it was.
-//
-// The sibling has a fixed name: every caller holds the lock of its backend.
 func (ms *metaStore) saveMeta(path metaPath, meta *Metadata) error {
 	bts, err := json.Marshal(meta)
 	if err != nil {
@@ -119,20 +113,16 @@ func (ms *metaStore) saveMeta(path metaPath, meta *Metadata) error {
 	}
 
 	fullPath := path.FilePath()
-	if err := ms.fs.MkdirAll(filepath.Dir(fullPath), 0777); err != nil {
+	dir := filepath.Dir(fullPath)
+	if err := ms.fs.MkdirAll(dir, 0777); err != nil {
 		return err
 	}
 
-	tmpPath := fullPath + metaTempSuffix
-	if err := afero.WriteFile(ms.fs, tmpPath, bts, 0666); err != nil {
-		ms.fs.Remove(tmpPath)
+	tmpName, err := writeTemp(ms.fs, dir, metaTempPattern, bytes.NewReader(bts))
+	if err != nil {
 		return err
 	}
-	if err := ms.fs.Rename(tmpPath, fullPath); err != nil {
-		ms.fs.Remove(tmpPath)
-		return err
-	}
-	return nil
+	return publish(ms.fs, tmpName, fullPath)
 }
 
 func (ms *metaStore) deleteMeta(path metaPath) error {

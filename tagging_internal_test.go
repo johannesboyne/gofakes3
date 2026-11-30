@@ -1,6 +1,7 @@
 package gofakes3
 
 import (
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -139,6 +140,60 @@ func TestWriteMetadataHeadersTaggingKeyCase(t *testing.T) {
 	if len(h) != 0 {
 		t.Errorf("without tags: got %v", h)
 	}
+
+	// With the key in two spellings, the tags are those under the canonical
+	// one, as for GetObjectTagging, and neither of the two is written out.
+	for _, tc := range []struct {
+		meta map[string]string
+		want http.Header
+	}{
+		{map[string]string{"X-Amz-Tagging": "", "x-amz-tagging": "a=1"}, http.Header{}},
+		{map[string]string{"X-Amz-Tagging": "a=1&b=2", "x-amz-tagging": ""}, http.Header{"X-Amz-Tagging-Count": {"2"}}},
+		{map[string]string{"X-Amz-Tagging": "a=1", "x-amz-tagging": "b=2&c=3", "X-AMZ-TAGGING": "d=4"}, http.Header{"X-Amz-Tagging-Count": {"1"}}},
+	} {
+		// The order in which a map is walked changes from one time to the next.
+		for i := 0; i < 20; i++ {
+			h := http.Header{}
+			writeMetadataHeaders(h, tc.meta)
+			if !reflect.DeepEqual(h, tc.want) {
+				t.Fatalf("with %v: got %v, want %v", tc.meta, h, tc.want)
+			}
+		}
+	}
+}
+
+// Cache-Control, Content-Language and Expires are kept as metadata, like the
+// other headers that describe the contents of an object.
+func TestMetadataHeadersKept(t *testing.T) {
+	meta, err := metadataHeaders(http.Header{
+		"Cache-Control":       {"max-age=60"},
+		"Content-Disposition": {"attachment"},
+		"Content-Encoding":    {"gzip"},
+		"Content-Language":    {"de"},
+		"Content-Type":        {"text/plain"},
+		"Expires":             {"Wed, 02 Jan 2030 03:04:05 GMT"},
+		"X-Amz-Meta-Key":      {"value"},
+		"Content-Length":      {"5"},
+		"Authorization":       {"secret"},
+		"If-None-Match":       {"*"},
+	}, time.Unix(0, 0), DefaultMetadataSizeLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := map[string]string{
+		"Cache-Control":       "max-age=60",
+		"Content-Disposition": "attachment",
+		"Content-Encoding":    "gzip",
+		"Content-Language":    "de",
+		"Content-Type":        "text/plain",
+		"Expires":             "Wed, 02 Jan 2030 03:04:05 GMT",
+		"X-Amz-Meta-Key":      "value",
+		"Last-Modified":       "Thu, 01 Jan 1970 00:00:00 GMT",
+	}
+	if !reflect.DeepEqual(meta, want) {
+		t.Fatalf("got %v, want %v", meta, want)
+	}
 }
 
 func TestTaggingValue(t *testing.T) {
@@ -203,12 +258,290 @@ func TestIsCopyHeader(t *testing.T) {
 		"X-Amz-Copy-Source-If-Modified-Since": true,
 		"X-Amz-Tagging-Directive":             true,
 		"X-Amz-Metadata-Directive":            true,
+		"X-Amz-Checksum-Algorithm":            true,
+		"X-Amz-Checksum-Sha256":               false,
 		"X-Amz-Tagging":                       false,
 		"X-Amz-Meta-Copy-Source":              false,
 		"Content-Type":                        false,
 	} {
 		if got := isCopyHeader(key); got != want {
 			t.Errorf("isCopyHeader(%q) = %v, want %v", key, got, want)
+		}
+	}
+}
+
+func TestCopyChecksumHeader(t *testing.T) {
+	for _, tc := range []struct {
+		algorithm string
+		want      string
+		valid     bool
+	}{
+		{"", "", true},
+		{"CRC32", "X-Amz-Checksum-Crc32", true},
+		{"CRC32C", "X-Amz-Checksum-Crc32c", true},
+		{"CRC64NVME", "X-Amz-Checksum-Crc64nvme", true},
+		{"SHA1", "X-Amz-Checksum-Sha1", true},
+		{"SHA256", "X-Amz-Checksum-Sha256", true},
+		{"sha256", "X-Amz-Checksum-Sha256", true},
+		{"MD5", "", false},
+		{"SHA512", "", false},
+		{"Algorithm", "", false},
+	} {
+		h := http.Header{}
+		if tc.algorithm != "" {
+			h.Set("X-Amz-Checksum-Algorithm", tc.algorithm)
+		}
+		got, err := copyChecksumHeader(h)
+		if tc.valid {
+			if err != nil || got != tc.want {
+				t.Errorf("%q: got %q and %v, want %q", tc.algorithm, got, err, tc.want)
+			}
+			// The key is the one that a PUT stores a checksum of that kind under.
+			if got != "" && (got != http.CanonicalHeaderKey(got) || NewChecksumHash(got) == nil) {
+				t.Errorf("%q: %q is not the key of a checksum", tc.algorithm, got)
+			}
+			continue
+		}
+		if !HasErrorCode(err, ErrInvalidArgument) {
+			t.Errorf("%q: expected InvalidArgument, got %q and %v", tc.algorithm, got, err)
+		}
+	}
+}
+
+func TestNewChecksumHash(t *testing.T) {
+	for name, size := range map[string]int{
+		"x-amz-checksum-crc32":     4,
+		"X-Amz-Checksum-Crc32c":    4,
+		"X-AMZ-CHECKSUM-CRC64NVME": 8,
+		"x-amz-checksum-sha1":      20,
+		"X-Amz-Checksum-Sha256":    32,
+	} {
+		if h := NewChecksumHash(name); h == nil || h.Size() != size {
+			t.Errorf("NewChecksumHash(%q): got %v, want a hash of %d bytes", name, h, size)
+		}
+	}
+	for _, name := range []string{"", "sha256", "x-amz-checksum-md5", "x-amz-checksum-algorithm", "X-Amz-Checksum-Type"} {
+		if h := NewChecksumHash(name); h != nil {
+			t.Errorf("NewChecksumHash(%q) is not nil", name)
+		}
+	}
+}
+
+func TestCopyMetadata(t *testing.T) {
+	request := map[string]string{
+		"X-Amz-Copy-Source":          "bucket/key",
+		"X-Amz-Copy-Source-If-Match": `"etag"`,
+		"X-Amz-Tagging-Directive":    "REPLACE",
+		"X-Amz-Metadata-Directive":   "REPLACE",
+		"X-Amz-Checksum-Algorithm":   "SHA256",
+		"X-Amz-Tagging":              "request=1",
+		"X-Amz-Meta-Both":            "request",
+		"X-Amz-Meta-Request":         "request",
+		"Cache-Control":              "max-age=60",
+		"Last-Modified":              "now",
+	}
+	source := map[string]string{
+		"x-amz-tagging":                "source=1",
+		"X-Amz-Meta-Both":              "source",
+		"X-Amz-Meta-Source":            "source",
+		"X-Amz-Acl":                    "private",
+		"X-Amz-Copy-Source":            "stored/by-an-older-version",
+		"X-Amz-Checksum-Crc32":         "crc32",
+		"X-Amz-Checksum-Type":          "FULL_OBJECT",
+		"X-Amz-Sdk-Checksum-Algorithm": "CRC32",
+		"Content-Type":                 "text/plain",
+		"Last-Modified":                "then",
+	}
+	snapshot := func(m map[string]string) map[string]string {
+		out := make(map[string]string, len(m))
+		for k, v := range m {
+			out[k] = v
+		}
+		return out
+	}
+	requestBefore, sourceBefore := snapshot(request), snapshot(source)
+
+	for _, tc := range []struct {
+		name                                      string
+		replaceTags, replaceMeta, replaceChecksum bool
+		want                                      map[string]string
+	}{
+		{"COPY", false, false, false, map[string]string{
+			"X-Amz-Tagging": "source=1", "X-Amz-Meta-Both": "request", "X-Amz-Meta-Request": "request", "X-Amz-Meta-Source": "source",
+			"Cache-Control": "max-age=60", "Content-Type": "text/plain", "Last-Modified": "now",
+			"X-Amz-Checksum-Crc32": "crc32", "X-Amz-Checksum-Type": "FULL_OBJECT", "X-Amz-Sdk-Checksum-Algorithm": "CRC32",
+		}},
+		{"REPLACE of the tags", true, false, false, map[string]string{
+			"X-Amz-Tagging": "request=1", "X-Amz-Meta-Both": "request", "X-Amz-Meta-Request": "request", "X-Amz-Meta-Source": "source",
+			"Cache-Control": "max-age=60", "Content-Type": "text/plain", "Last-Modified": "now",
+			"X-Amz-Checksum-Crc32": "crc32", "X-Amz-Checksum-Type": "FULL_OBJECT", "X-Amz-Sdk-Checksum-Algorithm": "CRC32",
+		}},
+		{"REPLACE of the metadata", false, true, false, map[string]string{
+			"X-Amz-Tagging": "source=1", "X-Amz-Meta-Both": "request", "X-Amz-Meta-Request": "request",
+			"Cache-Control": "max-age=60", "Last-Modified": "now",
+			"X-Amz-Checksum-Crc32": "crc32", "X-Amz-Checksum-Type": "FULL_OBJECT", "X-Amz-Sdk-Checksum-Algorithm": "CRC32",
+		}},
+		{"another checksum", false, false, true, map[string]string{
+			"X-Amz-Tagging": "source=1", "X-Amz-Meta-Both": "request", "X-Amz-Meta-Request": "request", "X-Amz-Meta-Source": "source",
+			"Cache-Control": "max-age=60", "Content-Type": "text/plain", "Last-Modified": "now",
+		}},
+		{"REPLACE of both and another checksum", true, true, true, map[string]string{
+			"X-Amz-Tagging": "request=1", "X-Amz-Meta-Both": "request", "X-Amz-Meta-Request": "request",
+			"Cache-Control": "max-age=60", "Last-Modified": "now",
+		}},
+	} {
+		got := copyMetadata(request, source, tc.replaceTags, tc.replaceMeta, tc.replaceChecksum)
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s:\ngot  %v\nwant %v", tc.name, got, tc.want)
+		}
+	}
+	if !reflect.DeepEqual(request, requestBefore) || !reflect.DeepEqual(source, sourceBefore) {
+		t.Fatal("copyMetadata changed the metadata it was given")
+	}
+
+	// The tags are set, empty if need be.
+	for _, replaceTags := range []bool{false, true} {
+		got := copyMetadata(map[string]string{}, map[string]string{}, replaceTags, false, false)
+		if value, ok := got["X-Amz-Tagging"]; !ok || value != "" {
+			t.Errorf("without tags, replace %v: got %v", replaceTags, got)
+		}
+	}
+}
+
+// Without versions, an object is its own null version and has no other.
+func TestTaggingVersionID(t *testing.T) {
+	versioned := &GoFakeS3{versioned: struct{ VersionedBackend }{}}
+	for _, versionID := range []VersionID{"", "null", "3/VERSION"} {
+		if got, err := versioned.taggingVersionID(versionID); err != nil || got != versionID {
+			t.Errorf("with versions, %q: got %q and %v", versionID, got, err)
+		}
+		if got := versioned.unversionedNull(versionID); got != versionID {
+			t.Errorf("with versions, %q is looked up as %q", versionID, got)
+		}
+	}
+
+	unversioned := &GoFakeS3{}
+	for _, versionID := range []VersionID{"", "null"} {
+		if got, err := unversioned.taggingVersionID(versionID); err != nil || got != "" {
+			t.Errorf("without versions, %q: got %q and %v", versionID, got, err)
+		}
+		if got := unversioned.unversionedNull(versionID); got != "" {
+			t.Errorf("without versions, %q is looked up as %q", versionID, got)
+		}
+	}
+	if _, err := unversioned.taggingVersionID("3/VERSION"); !HasErrorCode(err, ErrNotImplemented) {
+		t.Errorf("without versions, a version: expected NotImplemented, got %v", err)
+	}
+	if got := unversioned.unversionedNull("3/VERSION"); got != "3/VERSION" {
+		t.Errorf("without versions, a version is looked up as %q", got)
+	}
+}
+
+// A WriteConditions that is nil holds, as it does where it is not checked.
+func TestNilWriteConditions(t *testing.T) {
+	var c *WriteConditions
+	if c.NeedsETag() {
+		t.Error("nil conditions need an ETag")
+	}
+	for _, exists := range []bool{false, true} {
+		if err := c.Check(exists, `"etag"`); err != nil {
+			t.Errorf("nil conditions on a destination that exists %v: %v", exists, err)
+		}
+	}
+}
+
+func TestParseTaggingXML(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		body  string
+		want  []Tag
+		valid bool
+	}{
+		{"empty TagSet", `<Tagging><TagSet/></Tagging>`, []Tag{}, true},
+		{"tags", `<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag><Tag><Key>b</Key><Value></Value></Tag></TagSet></Tagging>`, []Tag{{Key: "a", Value: "1"}, {Key: "b"}}, true},
+		{"declaration and namespace", `<?xml version="1.0" encoding="UTF-8"?>` + "\n" + `<Tagging xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><TagSet/></Tagging>` + "\n", []Tag{}, true},
+		{"comments around the document", `<!-- before --><Tagging><TagSet/></Tagging><!-- after -->`, []Tag{}, true},
+		{"white space around the document", " \n\t<Tagging><TagSet/></Tagging>\r\n ", []Tag{}, true},
+
+		{"nothing", ``, nil, false},
+		{"white space alone", " \n", nil, false},
+		{"no TagSet", `<Tagging/>`, nil, false},
+		{"no Value", `<Tagging><TagSet><Tag><Key>k</Key></Tag></TagSet></Tagging>`, nil, false},
+		{"no Key", `<Tagging><TagSet><Tag><Value>v</Value></Tag></TagSet></Tagging>`, nil, false},
+		{"other root element", `<TagSet/>`, nil, false},
+		{"truncated", `<Tagging><TagSet>`, nil, false},
+		{"broken element after the document", `<Tagging><TagSet/></Tagging><broken`, nil, false},
+		{"closing tag after the document", `<Tagging><TagSet/></Tagging></Tagging>`, nil, false},
+		{"element after the document", `<Tagging><TagSet/></Tagging><More/>`, nil, false},
+		{"second document", `<Tagging><TagSet/></Tagging><Tagging><TagSet/></Tagging>`, nil, false},
+		{"text after the document", `<Tagging><TagSet/></Tagging>more`, nil, false},
+		{"text before the document", `more<Tagging><TagSet/></Tagging>`, nil, false},
+		{"processing instruction after the document", `<Tagging><TagSet/></Tagging><?more?>`, nil, false},
+	} {
+		got, err := parseTaggingXML([]byte(tc.body))
+		if tc.valid {
+			if err != nil || !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("%s: got %v and %v, want %v", tc.name, got, err, tc.want)
+			}
+		} else if !HasErrorCode(err, ErrMalformedXML) {
+			t.Errorf("%s: expected MalformedXML, got %v and %v", tc.name, got, err)
+		}
+	}
+}
+
+func TestVerifyChecksumHeaders(t *testing.T) {
+	body := []byte("hello world")
+	sum := func(name string, data []byte) string {
+		h := newChecksumHash(name)
+		h.Write(data)
+		return base64.StdEncoding.EncodeToString(h.Sum(nil))
+	}
+
+	valid := http.Header{}
+	for _, name := range checksumHeaders {
+		// Every kind on its own, announced and not.
+		for _, announced := range []bool{false, true} {
+			h := http.Header{}
+			h.Set(name, sum(name, body))
+			if announced {
+				h.Set("X-Amz-Sdk-Checksum-Algorithm", strings.ToUpper(strings.TrimPrefix(name, "x-amz-checksum-")))
+			}
+			if err := verifyChecksumHeaders(h, body); err != nil {
+				t.Errorf("%s, announced %v: %v", name, announced, err)
+			}
+		}
+		valid.Set(name, sum(name, body))
+
+		h := http.Header{}
+		h.Set(name, sum(name, []byte("another body")))
+		if err := verifyChecksumHeaders(h, body); !HasErrorCode(err, ErrBadDigest) {
+			t.Errorf("%s of another body: expected BadDigest, got %v", name, err)
+		}
+	}
+	// All of them at once.
+	if err := verifyChecksumHeaders(valid, body); err != nil {
+		t.Errorf("every checksum: %v", err)
+	}
+	if err := verifyChecksumHeaders(http.Header{}, body); err != nil {
+		t.Errorf("no checksum: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		header http.Header
+		code   ErrorCode
+	}{
+		{"announced and missing", http.Header{"X-Amz-Sdk-Checksum-Algorithm": {"CRC32"}}, ErrInvalidDigest},
+		{"announced and empty", http.Header{"X-Amz-Sdk-Checksum-Algorithm": {"CRC32"}, "X-Amz-Checksum-Crc32": {""}}, ErrInvalidDigest},
+		{"another kind than announced", http.Header{"X-Amz-Sdk-Checksum-Algorithm": {"SHA1"}, "X-Amz-Checksum-Crc32": {sum("x-amz-checksum-crc32", body)}}, ErrInvalidDigest},
+		{"unknown algorithm", http.Header{"X-Amz-Sdk-Checksum-Algorithm": {"MD5"}}, ErrInvalidArgument},
+		{"not base64", http.Header{"X-Amz-Checksum-Sha256": {"not base64!"}}, ErrInvalidDigest},
+		{"of another length", http.Header{"X-Amz-Checksum-Sha256": {sum("x-amz-checksum-sha1", body)}}, ErrInvalidDigest},
+		{"empty", http.Header{"X-Amz-Checksum-Sha256": {""}}, ErrInvalidDigest},
+		{"twice", http.Header{"X-Amz-Checksum-Crc32": {sum("x-amz-checksum-crc32", body), sum("x-amz-checksum-crc32", body)}}, ErrInvalidDigest},
+	} {
+		if err := verifyChecksumHeaders(tc.header, body); !HasErrorCode(err, tc.code) {
+			t.Errorf("%s: expected %s, got %v", tc.name, tc.code, err)
 		}
 	}
 }

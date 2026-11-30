@@ -2,6 +2,7 @@ package gofakes3
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/xml"
 	"io"
 	"net/http"
@@ -37,8 +38,11 @@ const (
 const tagPunctuation = "+-=._:/@"
 
 // TaggingBackend reads and updates an object's tags in place without
-// rewriting its body. Backends that do not implement TaggingBackend fall
-// back to HeadObject/GetObject and PutObject.
+// rewriting its body. For a Backend that does not implement TaggingBackend,
+// GetObjectTagging reads the tags with HeadObject or HeadObjectVersion, and
+// PutObjectTagging and DeleteObjectTagging are not implemented: the Backend
+// interface can only change tags by writing the whole object again, which
+// cannot be told apart from a PUT that arrives in the meantime.
 //
 // versionID is empty when the request omitted versionId, "null" for an
 // explicit null version, or a specific version ID.
@@ -82,10 +86,13 @@ func (g *GoFakeS3) getObjectTagging(bucket, object string, versionID VersionID, 
 	if err := g.ensureBucketExists(bucket); err != nil {
 		return err
 	}
+	versionID, err := g.taggingVersionID(versionID)
+	if err != nil {
+		return err
+	}
 
 	var value string
 	var version VersionID
-	var err error
 	if tb, ok := g.storage.(TaggingBackend); ok {
 		value, version, err = tb.GetObjectTagging(bucket, object, versionID)
 	} else {
@@ -98,9 +105,7 @@ func (g *GoFakeS3) getObjectTagging(bucket, object string, versionID VersionID, 
 	// Tags stored before they were validated may not parse; return the rest.
 	tags, _ := decodeTags(value)
 
-	if version != "" {
-		w.Header().Set("x-amz-version-id", string(version))
-	}
+	g.writeTaggingVersion(w, version)
 	return g.xmlEncoder(w).Encode(Tagging{
 		Xmlns:  "http://s3.amazonaws.com/doc/2006-03-01/",
 		TagSet: TagSet{Tags: tags},
@@ -149,9 +154,8 @@ type taggingRequest struct {
 }
 
 // readTaggingBody reads the tag set of a PutObjectTagging request. Like
-// PutObject, it checks the body against Content-MD5 if the header is there. A
-// Tagging without a TagSet, or a Tag without a Key or a Value, is malformed;
-// an empty TagSet is how a client removes all tags.
+// PutObject, it checks the body against Content-MD5 if the header is there,
+// and against the checksums that the request declares.
 func (g *GoFakeS3) readTaggingBody(r *http.Request) ([]Tag, error) {
 	var md5Base64 string
 	if g.integrityCheck {
@@ -173,102 +177,180 @@ func (g *GoFakeS3) readTaggingBody(r *http.Request) ([]Tag, error) {
 		return nil, err
 	}
 
-	var in taggingRequest
-	if err := xml.Unmarshal(body, &in); err != nil {
-		return nil, ErrorMessage(ErrMalformedXML, err.Error())
+	if g.integrityCheck {
+		if err := verifyChecksumHeaders(r.Header, body); err != nil {
+			return nil, err
+		}
 	}
+
+	return parseTaggingXML(body)
+}
+
+// verifyChecksumHeaders checks a request body against the x-amz-checksum-*
+// headers of the request. A checksum that x-amz-sdk-checksum-algorithm
+// announces has to be there.
+func verifyChecksumHeaders(h http.Header, body []byte) error {
+	if algorithm := h.Get("X-Amz-Sdk-Checksum-Algorithm"); algorithm != "" {
+		name := "x-amz-checksum-" + strings.ToLower(algorithm)
+		if newChecksumHash(name) == nil {
+			return ErrorInvalidArgument("x-amz-sdk-checksum-algorithm", algorithm, "Unknown checksum algorithm")
+		}
+		if h.Get(name) == "" {
+			return ErrorMessagef(ErrInvalidDigest, "The request declares the checksum algorithm %s but has no %s header", algorithm, name)
+		}
+	}
+
+	for _, name := range checksumHeaders {
+		values, ok := h[textproto.CanonicalMIMEHeaderKey(name)]
+		if !ok {
+			continue
+		}
+
+		hash := newChecksumHash(name)
+		var want []byte
+		if len(values) == 1 {
+			want, _ = base64.StdEncoding.DecodeString(values[0])
+		}
+		if len(want) != hash.Size() {
+			return ErrorMessagef(ErrInvalidDigest, "The value of the %s header is not valid", name)
+		}
+
+		hash.Write(body)
+		if !bytes.Equal(hash.Sum(nil), want) {
+			return ErrorMessagef(ErrBadDigest, "The %s you specified did not match what we received", name)
+		}
+	}
+	return nil
+}
+
+// parseTaggingXML reads a Tagging document, the body of PutObjectTagging. A
+// Tagging without a TagSet, or a Tag without a Key or a Value, is malformed;
+// an empty TagSet is how a client removes all tags. Nothing may come after
+// the document but white space and comments, and nothing but that, the XML
+// declaration and a document type before it.
+func parseTaggingXML(body []byte) ([]Tag, error) {
+	malformed := func(err error) error {
+		if err == nil || err == io.EOF {
+			return ErrorMessage(ErrMalformedXML, ErrMalformedXML.Message())
+		}
+		return ErrorMessage(ErrMalformedXML, err.Error())
+	}
+
+	dec := xml.NewDecoder(bytes.NewReader(body))
+
+	var root *xml.StartElement
+	for root == nil {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, malformed(err)
+		}
+		switch tok := tok.(type) {
+		case xml.StartElement:
+			root = &tok
+		case xml.CharData:
+			if len(bytes.TrimSpace(tok)) != 0 {
+				return nil, malformed(nil)
+			}
+		case xml.ProcInst, xml.Comment, xml.Directive:
+		default:
+			return nil, malformed(nil)
+		}
+	}
+
+	var in taggingRequest
+	if err := dec.DecodeElement(&in, root); err != nil {
+		return nil, malformed(err)
+	}
+
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		} else if err != nil {
+			return nil, malformed(err)
+		}
+		switch tok := tok.(type) {
+		case xml.CharData:
+			if len(bytes.TrimSpace(tok)) != 0 {
+				return nil, malformed(nil)
+			}
+		case xml.Comment:
+		default:
+			return nil, malformed(nil)
+		}
+	}
+
 	if in.TagSet == nil {
-		return nil, ErrorMessage(ErrMalformedXML, ErrMalformedXML.Message())
+		return nil, malformed(nil)
 	}
 
 	tags := make([]Tag, 0, len(in.TagSet.Tags))
 	for _, tag := range in.TagSet.Tags {
 		if tag.Key == nil || tag.Value == nil {
-			return nil, ErrorMessage(ErrMalformedXML, ErrMalformedXML.Message())
+			return nil, malformed(nil)
 		}
 		tags = append(tags, Tag{Key: *tag.Key, Value: *tag.Value})
 	}
 	return tags, nil
 }
 
-// tagWriteAttempts is how often storeObjectTags reads and writes an object
-// again when it was replaced in the meantime.
-const tagWriteAttempts = 5
-
 // setObjectTags replaces the tags of an object with tags, as encoded by
 // encodeTags, and writes the response.
 func (g *GoFakeS3) setObjectTags(bucket, object string, versionID VersionID, tags string, status int, w http.ResponseWriter) error {
-	version, err := g.storeObjectTags(bucket, object, versionID, tags)
+	tb, ok := g.storage.(TaggingBackend)
+	if !ok {
+		// Backend can only store tags by writing the object again with its
+		// contents and all of its metadata. A PUT in between is lost that
+		// way, and an ETag does not show one that has the same contents; in a
+		// bucket with versioning, the write also adds a version.
+		return ErrorMessage(ErrNotImplemented, "The storage backend cannot change the tags of an object in place")
+	}
+
+	versionID, err := g.taggingVersionID(versionID)
 	if err != nil {
 		return err
 	}
 
-	if version != "" {
-		w.Header().Set("x-amz-version-id", string(version))
+	version, err := tb.SetObjectTagging(bucket, object, versionID, tags)
+	if err != nil {
+		return err
 	}
+
+	g.writeTaggingVersion(w, version)
 	w.WriteHeader(status)
 	return nil
 }
 
-// storeObjectTags replaces the tags of an object and returns the version they
-// were stored with. A TaggingBackend does this in place. For any other backend
-// the object is written again, which is tried a few times if the object keeps
-// changing in between.
-func (g *GoFakeS3) storeObjectTags(bucket, object string, versionID VersionID, tags string) (VersionID, error) {
-	if tb, ok := g.storage.(TaggingBackend); ok {
-		return tb.SetObjectTagging(bucket, object, versionID, tags)
-	}
-
-	versionID, err := g.fallbackVersion(bucket, versionID)
-	if err != nil {
-		return "", err
-	}
-
-	for attempt := 1; ; attempt++ {
-		version, err := g.writeObjectTags(bucket, object, versionID, tags)
-		if HasErrorCode(err, ErrPreconditionFailed) {
-			if attempt < tagWriteAttempts {
-				continue
-			}
-			return "", ErrorMessage(ErrOperationAborted, ErrOperationAborted.Message())
-		}
-		return version, err
-	}
-}
-
-// fallbackVersion maps the version of a tagging request to one that Backend
-// and VersionedBackend can address. They cannot name the null version: it is
-// the current version in a bucket that was never versioned, and is not found
-// in any other bucket.
-func (g *GoFakeS3) fallbackVersion(bucket string, versionID VersionID) (VersionID, error) {
-	if versionID != nullVersionID {
+// taggingVersionID maps the version of a tagging request to the one to ask
+// the backend for. If versions are not in use, because the backend has none
+// or WithoutVersioning disabled them, an object is its own null version and
+// has no other.
+func (g *GoFakeS3) taggingVersionID(versionID VersionID) (VersionID, error) {
+	if g.versioned != nil || versionID == "" {
 		return versionID, nil
 	}
-	if g.versioned != nil {
-		config, err := g.versioned.VersioningConfiguration(bucket)
-		if err != nil {
-			return "", err
-		}
-		if config.Status != VersioningNone {
-			return "", ErrNoSuchVersion
-		}
+	if versionID == nullVersionID {
+		return "", nil
 	}
-	return "", nil
+	return "", ErrNotImplemented
+}
+
+// writeTaggingVersion sets the header that names the version a tagging request
+// was applied to, unless versions are not in use.
+func (g *GoFakeS3) writeTaggingVersion(w http.ResponseWriter, version VersionID) {
+	if g.versioned != nil && version != "" {
+		w.Header().Set("x-amz-version-id", string(version))
+	}
 }
 
 // readObjectTags returns the tags of an object, and the version they belong
-// to, from a backend that is not a TaggingBackend.
+// to, from a backend that is not a TaggingBackend. versionID has been through
+// taggingVersionID, so a version is only asked of a VersionedBackend.
 func (g *GoFakeS3) readObjectTags(bucket, object string, versionID VersionID) (string, VersionID, error) {
-	versionID, err := g.fallbackVersion(bucket, versionID)
-	if err != nil {
-		return "", "", err
-	}
-
 	var obj *Object
+	var err error
 	if versionID == "" {
-		obj, err = g.storage.GetObject(bucket, object, nil)
-	} else if g.versioned == nil {
-		return "", "", ErrNotImplemented
+		obj, err = g.storage.HeadObject(bucket, object)
 	} else {
 		obj, err = g.versioned.HeadObjectVersion(bucket, object, versionID)
 	}
@@ -278,7 +360,9 @@ func (g *GoFakeS3) readObjectTags(bucket, object string, versionID VersionID) (s
 	if obj == nil {
 		return "", "", ErrInternal
 	}
-	obj.Contents.Close()
+	if obj.Contents != nil {
+		obj.Contents.Close()
+	}
 	if obj.IsDeleteMarker {
 		if versionID != "" {
 			return "", "", ErrMethodNotAllowed
@@ -287,57 +371,6 @@ func (g *GoFakeS3) readObjectTags(bucket, object string, versionID VersionID) (s
 	}
 
 	return taggingValue(obj.Metadata), obj.VersionID, nil
-}
-
-// writeObjectTags stores tags with the current version of an object in a
-// backend that is not a TaggingBackend. The Backend interface cannot change
-// the metadata of an object on its own, so the object is written again with
-// its contents and the new metadata; in a versioned bucket, this creates a new
-// version. The write is conditional on the ETag that was read and fails with
-// ErrPreconditionFailed if the object was replaced in the meantime.
-func (g *GoFakeS3) writeObjectTags(bucket, object string, versionID VersionID, tags string) (VersionID, error) {
-	obj, err := g.storage.GetObject(bucket, object, nil)
-	if err != nil {
-		return "", err
-	}
-	if obj == nil {
-		return "", ErrInternal
-	}
-
-	if obj.IsDeleteMarker {
-		obj.Contents.Close()
-		return "", KeyNotFound(object)
-	}
-
-	if versionID != "" && versionID != obj.VersionID {
-		// Writing an older version again would make it the current one.
-		obj.Contents.Close()
-		return "", ErrNotImplemented
-	}
-
-	if taggingValue(obj.Metadata) == tags {
-		obj.Contents.Close()
-		return obj.VersionID, nil
-	}
-
-	// Read the whole body first: a backend may truncate the stored object
-	// before it reads the new contents.
-	body, err := ReadAll(obj.Contents, obj.Size)
-	obj.Contents.Close()
-	if err != nil {
-		return "", err
-	}
-
-	// An empty value rather than no key, so that a backend which still merges
-	// the previous metadata into a PUT does not bring the old tags back.
-	meta := s3tag.Set(obj.Metadata, tags)
-
-	etag := FormatETag(obj.Hash)
-	result, err := g.storage.PutObject(bucket, object, meta, bytes.NewReader(body), int64(len(body)), &PutConditions{IfMatch: &etag})
-	if err != nil {
-		return "", err
-	}
-	return result.VersionID, nil
 }
 
 // taggingValue returns the tags in the metadata of an object, in their

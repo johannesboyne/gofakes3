@@ -166,7 +166,7 @@ func TestSetObjectTaggingInPlace(t *testing.T) {
 			// The metadata is written to a file next to it, which is renamed.
 			if b.metaDir != "" {
 				err := filepath.WalkDir(b.metaDir, func(path string, d os.DirEntry, err error) error {
-					if err == nil && strings.HasSuffix(d.Name(), metaTempSuffix) {
+					if err == nil && strings.HasSuffix(d.Name(), ".tmp") {
 						t.Errorf("%s was left behind", path)
 					}
 					return err
@@ -274,56 +274,5 @@ func TestSetObjectTaggingForeignFile(t *testing.T) {
 	}
 	if gofakes3.FormatETag(obj.Hash) != `"5d41402abc4b2a76b9719d911017c592"` { // md5("hello")
 		t.Fatalf("got ETag %s", gofakes3.FormatETag(obj.Hash))
-	}
-}
-
-// saveMeta replaces the metadata of an object as a whole, or not at all.
-func TestSaveMetaKeepsMetadataWhenWriteFails(t *testing.T) {
-	dir := t.TempDir()
-	osFs, err := FsPath(dir, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ms := newMetaStore(osFs, modTimeFsCalc(osFs))
-	path := ms.metaPath("bucket", "dir/object")
-	stored := filepath.Join(dir, path.FilePath())
-
-	first := &Metadata{File: "dir/object", Size: 5, Hash: []byte("hash"), Meta: map[string]string{"X-Amz-Tagging": "old=1"}}
-	if err := ms.saveMeta(path, first); err != nil {
-		t.Fatal(err)
-	}
-	want, err := os.ReadFile(stored)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// The file that is written first cannot be created where a directory is.
-	if err := os.Mkdir(stored+metaTempSuffix, 0777); err != nil {
-		t.Fatal(err)
-	}
-	second := &Metadata{File: "dir/object", Size: 5, Hash: []byte("hash"), Meta: map[string]string{"X-Amz-Tagging": "new=1"}}
-	if err := ms.saveMeta(path, second); err == nil {
-		t.Fatal("saveMeta succeeded without writing")
-	}
-	if got, err := os.ReadFile(stored); err != nil || string(got) != string(want) {
-		t.Fatalf("the failed write changed the metadata to %q, %v", got, err)
-	}
-
-	// saveMeta may have cleared the path of its file already.
-	if err := os.RemoveAll(stored + metaTempSuffix); err != nil {
-		t.Fatal(err)
-	}
-	if err := ms.saveMeta(path, second); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := os.ReadFile(stored); err != nil || !strings.Contains(string(got), "new=1") {
-		t.Fatalf("got metadata %q, %v", got, err)
-	}
-	entries, err := os.ReadDir(filepath.Dir(stored))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 {
-		t.Fatalf("the metadata directory has %d entries, want the metadata alone", len(entries))
 	}
 }

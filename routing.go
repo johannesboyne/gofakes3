@@ -60,16 +60,10 @@ func (g *GoFakeS3) routeBase(w http.ResponseWriter, r *http.Request) {
 		err = g.routeVersions(bucket, w, r)
 
 	} else if _, ok := query["tagging"]; ok {
-		// Not versionFromQuery: tagging tells the null version of an object
-		// apart from its current version.
-		var rawVersionID VersionID
-		if qv := query["versionId"]; len(qv) > 0 && qv[0] != "" {
-			rawVersionID = VersionID(qv[0])
-		}
-		err = g.routeTagging(bucket, object, rawVersionID, w, r)
+		err = g.routeTagging(bucket, object, versionFromQuery(query), w, r)
 
-	} else if versionID := versionFromQuery(query["versionId"]); versionID != "" {
-		err = g.routeVersion(bucket, object, VersionID(versionID), w, r)
+	} else if versionID := versionFromQuery(query); versionID != "" {
+		err = g.routeVersion(bucket, object, versionID, w, r)
 
 	} else if _, ok := query["acl"]; ok {
 		// ACLs are not enforced; accept the request as a no-op
@@ -229,14 +223,10 @@ func (g *GoFakeS3) routeMultipartUpload(bucket, object string, uploadID UploadID
 	}
 }
 
-func versionFromQuery(qv []string) string {
-	// The versionId subresource may be the string 'null'; this has been
-	// observed coming in via Boto. The S3 documentation for the "DELETE
-	// object" endpoint describes a 'null' version explicitly, but we don't
-	// want backend implementers to have to special-case this string, so
-	// let's hide it in here:
-	if len(qv) > 0 && qv[0] != "" && qv[0] != "null" {
-		return qv[0]
-	}
-	return ""
+// versionFromQuery returns the version that a request names with 'versionId',
+// or nothing if it names none. The ID "null" is passed on as it is: it names
+// the null version of an object, which is not the current version unless the
+// bucket was never versioned.
+func versionFromQuery(query url.Values) VersionID {
+	return VersionID(query.Get("versionId"))
 }

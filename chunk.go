@@ -60,6 +60,23 @@ var (
 	crc32cTable    = crc32.MakeTable(crc32.Castagnoli)
 )
 
+// checksumHeaders are the headers and trailers that carry a checksum of the
+// contents of an object, in lower case.
+var checksumHeaders = []string{
+	"x-amz-checksum-crc32",
+	"x-amz-checksum-crc32c",
+	"x-amz-checksum-crc64nvme",
+	"x-amz-checksum-sha1",
+	"x-amz-checksum-sha256",
+}
+
+// NewChecksumHash returns the hash behind an x-amz-checksum-* header such as
+// "x-amz-checksum-sha256", in any case, or nil if S3 has no such checksum. The
+// value of the header is the sum in base64.
+func NewChecksumHash(header string) hash.Hash {
+	return newChecksumHash(strings.ToLower(header))
+}
+
 func newChecksumHash(trailerName string) hash.Hash {
 	switch trailerName {
 	case "x-amz-checksum-crc32":

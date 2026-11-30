@@ -461,32 +461,18 @@ func (db *MultiBucketBackend) PutObject(
 		}
 	}
 
-	f, err := db.bucketFs.Create(objectFilePath)
+	// The contents are written to a file of their own and renamed into
+	// place. Writing over the file of the object would leave a reader that
+	// has it open with a part of the old contents and a part of the new, and
+	// the object destroyed if the write fails.
+	hasher := md5.New()
+	tmpName, err := writeTemp(db.bucketFs, objectDir, objectTempPattern, input, hasher)
 	if err != nil {
 		return result, err
 	}
-
-	var closed bool
-	defer func() {
-		// Unfortunately, afero's MemMapFs updates the mtime if you double-close, which
-		// highlights that other afero.Fs implementations may have side effects here::
-		if !closed {
-			f.Close()
-		}
-	}()
-
-	hasher := md5.New()
-	w := io.MultiWriter(f, hasher)
-	if _, err := io.Copy(w, input); err != nil {
+	if err := publish(db.bucketFs, tmpName, objectFilePath); err != nil {
 		return result, err
 	}
-
-	// We have to close here before we stat the file as some filesystems don't update the
-	// mtime until after close:
-	if err := f.Close(); err != nil {
-		return result, err
-	}
-	closed = true
 
 	stat, err := db.bucketFs.Stat(objectFilePath)
 	if err != nil {

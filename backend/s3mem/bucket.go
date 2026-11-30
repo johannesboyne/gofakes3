@@ -10,6 +10,10 @@ import (
 	"github.com/ryszard/goskiplist/skiplist"
 )
 
+// nullVersionID is how a request names the version of an object that was
+// written while versioning was not enabled for its bucket.
+const nullVersionID gofakes3.VersionID = "null"
+
 type versionGenFunc func() gofakes3.VersionID
 
 type versioningStatus int
@@ -181,31 +185,123 @@ func (b *bucket) object(objectName string) (obj *bucketObject) {
 	return obj
 }
 
+// objectVersion returns the version of an object that a request names: the
+// current version if versionID is empty, the null version if it is "null",
+// and the version with that ID otherwise. A delete marker is a version like
+// any other here, except that it hides the object from a request without a
+// version.
 func (b *bucket) objectVersion(objectName string, versionID gofakes3.VersionID) (*bucketData, error) {
 	obj := b.object(objectName)
 	if obj == nil {
 		return nil, gofakes3.KeyNotFound(objectName)
 	}
 
-	if versionID == "" {
-		if obj.data.deleteMarker {
+	var ver *bucketData
+	switch versionID {
+	case "":
+		if obj.data == nil || obj.data.deleteMarker {
 			return nil, gofakes3.KeyNotFound(objectName)
 		}
 		return obj.data, nil
+	case nullVersionID:
+		ver = obj.nullVersion()
+	default:
+		ver = obj.version(versionID)
 	}
-
-	if obj.data != nil && obj.data.versionID == versionID {
-		return obj.data, nil
-	}
-	if obj.versions == nil {
+	if ver == nil {
 		return nil, gofakes3.ErrNoSuchVersion
 	}
-	versionIface, _ := obj.versions.Get(versionID)
-	if versionIface == nil {
-		return nil, gofakes3.ErrNoSuchVersion
+	return ver, nil
+}
+
+// resolvedVersionID returns the version ID that S3 reports for ver. The
+// generated ID of a null version is internal.
+func (b *bucket) resolvedVersionID(ver *bucketData) gofakes3.VersionID {
+	if !ver.nullVersion {
+		return ver.versionID
+	}
+	if b.versioning == gofakes3.VersioningNone {
+		return ""
+	}
+	return nullVersionID
+}
+
+// nullVersion returns the null version of the object, or nil if it has none.
+func (b *bucketObject) nullVersion() *bucketData {
+	if b.data != nil && b.data.nullVersion {
+		return b.data
+	}
+	if b.versions == nil {
+		return nil
 	}
 
-	return versionIface.(*bucketData), nil
+	iter := b.versions.Iterator()
+	defer iter.Close()
+	for iter.Next() {
+		if ver := iter.Value().(*bucketData); ver.nullVersion {
+			return ver
+		}
+	}
+	return nil
+}
+
+// version returns the version of the object with the given ID, or nil if
+// there is none. A null version cannot be addressed by its generated ID.
+func (b *bucketObject) version(versionID gofakes3.VersionID) *bucketData {
+	if b.data != nil && !b.data.nullVersion && b.data.versionID == versionID {
+		return b.data
+	}
+	if b.versions == nil {
+		return nil
+	}
+
+	versionIface, _ := b.versions.Get(versionID)
+	if ver, ok := versionIface.(*bucketData); ok && !ver.nullVersion {
+		return ver
+	}
+	return nil
+}
+
+// keep adds a version to the older versions of the object.
+func (b *bucketObject) keep(ver *bucketData) {
+	if b.versions == nil {
+		b.versions = skiplist.NewCustomMap(func(l, r interface{}) bool {
+			return l.(gofakes3.VersionID) < r.(gofakes3.VersionID)
+		})
+	}
+	b.versions.Set(ver.versionID, ver)
+}
+
+// remove takes a version away from the object, whether it is the current
+// version or an older one. It does not choose another current version.
+func (b *bucketObject) remove(ver *bucketData) {
+	if ver == nil {
+		return
+	}
+	if b.data == ver {
+		b.data = nil
+	} else if b.versions != nil {
+		b.versions.Delete(ver.versionID)
+	}
+}
+
+// latest takes the most recent of the older versions out of them and returns
+// it, or nil if there are none. Version IDs sort in the order in which they
+// were generated.
+func (b *bucketObject) latest() *bucketData {
+	if b.versions == nil || b.versions.Len() == 0 {
+		return nil
+	}
+
+	var ver *bucketData
+	iter := b.versions.Iterator()
+	for iter.Next() {
+		ver = iter.Value().(*bucketData)
+	}
+	iter.Close()
+
+	b.versions.Delete(ver.versionID)
+	return ver
 }
 
 func (b *bucket) put(name string, item *bucketData) {
@@ -219,15 +315,15 @@ func (b *bucket) put(name string, item *bucketData) {
 		b.objects.Set(name, object)
 	}
 
-	if b.versioning == gofakes3.VersioningEnabled {
-		if object.data != nil {
-			if object.versions == nil {
-				object.versions = skiplist.NewCustomMap(func(l, r interface{}) bool {
-					return l.(gofakes3.VersionID) < r.(gofakes3.VersionID)
-				})
-			}
-			object.versions.Set(object.data.versionID, object.data)
-		}
+	if item.nullVersion {
+		// An object has one null version at most. A write without versioning,
+		// or with versioning suspended, replaces it wherever it is.
+		object.remove(object.nullVersion())
+	}
+	if object.data != nil {
+		// The current version has an ID, or the new one does: it stays, as an
+		// older version.
+		object.keep(object.data)
 	}
 
 	object.data = item
@@ -240,18 +336,19 @@ func (b *bucket) rm(name string, at time.Time) (result gofakes3.ObjectDeleteResu
 		return result, nil
 	}
 
-	if b.versioning == gofakes3.VersioningEnabled {
-		item := &bucketData{lastModified: at, name: name, deleteMarker: true}
-		b.put(name, item)
-		result.IsDeleteMarker = true
-		result.VersionID = item.versionID
-
-	} else {
-		object.data = nil
-		if object.versions == nil || object.versions.Len() == 0 {
-			b.objects.Delete(name)
-		}
+	if b.versioning == gofakes3.VersioningNone {
+		// The object is its null version and nothing else.
+		b.objects.Delete(name)
+		return result, nil
 	}
+
+	// A delete marker hides the object. With versioning enabled it gets an ID
+	// of its own; with versioning suspended it is the null version, and put
+	// has it replace the null version there was.
+	item := &bucketData{lastModified: at, name: name, deleteMarker: true}
+	b.put(name, item)
+	result.IsDeleteMarker = true
+	result.VersionID = b.resolvedVersionID(item)
 
 	return result, nil
 }
@@ -260,25 +357,29 @@ func (b *bucket) rmVersion(name string, versionID gofakes3.VersionID, at time.Ti
 	object := b.object(name)
 	if object == nil {
 		return result, nil
-
-	} else if object.data != nil && object.data.versionID == versionID {
-		result.VersionID = versionID
-		result.IsDeleteMarker = object.data.deleteMarker
-		object.data = nil
-
-	} else if object.versions != nil {
-		versionIface, ok := object.versions.Delete(versionID)
-		if !ok {
-			// S3 does not report an error when attemping to delete a key that does not exist
-			return result, nil
-		}
-
-		version := versionIface.(*bucketData)
-		result.VersionID = version.versionID
-		result.IsDeleteMarker = version.deleteMarker
 	}
 
-	if object.data == nil && (object.versions == nil || object.versions.Len() == 0) {
+	var ver *bucketData
+	if versionID == nullVersionID {
+		ver = object.nullVersion()
+	} else {
+		ver = object.version(versionID)
+	}
+	if ver == nil {
+		// S3 does not report an error when attemping to delete a version that does not exist
+		return result, nil
+	}
+
+	result.VersionID = versionID
+	result.IsDeleteMarker = ver.deleteMarker
+	object.remove(ver)
+
+	if object.data == nil {
+		// Without its current version, the most recent of the others is the
+		// current one again.
+		object.data = object.latest()
+	}
+	if object.data == nil {
 		b.objects.Delete(name)
 	}
 
