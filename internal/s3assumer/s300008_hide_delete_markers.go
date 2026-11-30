@@ -83,6 +83,9 @@ func findLatestDeleteMarker(ctx *Context, client *s3.Client, bucket *string, pre
 		if err != nil {
 			return false, err
 		}
+		if aws.ToBool(vers.IsTruncated) && aws.ToString(vers.NextKeyMarker) == "" {
+			return false, fmt.Errorf("truncated ListObjectVersions response missing NextKeyMarker")
+		}
 		if hasLatestDeleteMarker(vers.DeleteMarkers, key) {
 			return true, nil
 		}
@@ -92,9 +95,6 @@ func findLatestDeleteMarker(ctx *Context, client *s3.Client, bucket *string, pre
 		next := versionPageMarker{
 			key:       aws.ToString(vers.NextKeyMarker),
 			versionID: aws.ToString(vers.NextVersionIdMarker),
-		}
-		if next.key == "" {
-			return false, fmt.Errorf("truncated ListObjectVersions response missing NextKeyMarker")
 		}
 		if _, dup := seen[next]; dup {
 			return false, fmt.Errorf("repeated ListObjectVersions continuation marker (%q, %q)", next.key, next.versionID)

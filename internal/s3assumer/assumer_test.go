@@ -568,7 +568,7 @@ func TestS3AssumerErrorPaths(t *testing.T) {
 	t.Run("S300008 fails on truncated ListObjectVersions missing NextKeyMarker", func(t *testing.T) {
 		ctx := newSeededDeleteStub(t, "missing-ver-markers", func(w http.ResponseWriter, r *http.Request, keys []string) {
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>true</IsTruncated><NextVersionIdMarker>orphan-v</NextVersionIdMarker></ListVersionsResult>`))
+			_, _ = w.Write([]byte(`<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>true</IsTruncated><NextVersionIdMarker>orphan-v</NextVersionIdMarker><DeleteMarker><Key>` + keys[0] + `</Key><IsLatest>true</IsLatest></DeleteMarker></ListVersionsResult>`))
 		}, nil)
 		if err := (S300008HideDeleteMarkers{}).Run(ctx); err == nil || !strings.Contains(err.Error(), "missing NextKeyMarker") {
 			t.Fatalf("expected missing NextKeyMarker error, got %v", err)
