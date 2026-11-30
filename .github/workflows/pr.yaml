@@ -16,6 +16,18 @@ jobs:
     steps:
       - uses: "actions/checkout@v4"
       - uses: "actions/setup-go@v5"
+        with:
+          go-version-file: "go.mod"
+      - name: "Check formatting"
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files not formatted with gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: "Vet"
+        run: "go vet ./..."
       - name: "Unit tests with coverage"
         run: "go test ./... -race -count=1 -coverprofile=coverage.txt -covermode=atomic -coverpkg=./..."
       - name: "Coverage"

@@ -9,7 +9,6 @@ import (
 	"hash/crc32"
 	"hash/crc64"
 	"io"
-	"io/ioutil"
 	"strings"
 	"testing"
 
@@ -36,7 +35,7 @@ func TestChunkedUploadSuccess(t *testing.T) {
 
 	inner := strings.NewReader(payload)
 	chunkedReader := newChunkedReader(inner)
-	buf, err := ioutil.ReadAll(chunkedReader)
+	buf, err := io.ReadAll(chunkedReader)
 	assert.Equal(t, nil, err)
 	assert.Equal(t, string(buf), strings.Repeat("a", 65536+1024))
 }
@@ -49,7 +48,7 @@ func (errReader) Read(p []byte) (n int, err error) {
 
 func TestChunkedUploadFail(t *testing.T) {
 	chunkedReader := newChunkedReader(errReader{})
-	buf, err := ioutil.ReadAll(chunkedReader)
+	buf, err := io.ReadAll(chunkedReader)
 	assert.Equal(t, errors.New("err"), err)
 	assert.Equal(t, "", string(buf))
 
@@ -57,7 +56,7 @@ func TestChunkedUploadFail(t *testing.T) {
 		strings.NewReader("10000;chunk-signature=ad80c730a21e5b8d04586a2213dd63b9a0e99e0e2307b0ade35a65485a288648\r\n"),
 		errReader{},
 	))
-	buf, err = ioutil.ReadAll(chunkedReader)
+	buf, err = io.ReadAll(chunkedReader)
 	assert.Equal(t, errors.New("err"), err)
 	assert.Equal(t, "", string(buf))
 
@@ -65,7 +64,7 @@ func TestChunkedUploadFail(t *testing.T) {
 		strings.NewReader("incorrect_data"),
 		errReader{},
 	))
-	buf, err = ioutil.ReadAll(chunkedReader)
+	buf, err = io.ReadAll(chunkedReader)
 	assert.Equal(t, errors.New("expected integer"), err)
 	assert.Equal(t, "", string(buf))
 
@@ -75,7 +74,7 @@ func TestChunkedUploadFail(t *testing.T) {
 		strings.NewReader(payload),
 		errReader{},
 	))
-	buf, err = ioutil.ReadAll(chunkedReader)
+	buf, err = io.ReadAll(chunkedReader)
 	assert.Equal(t, errors.New("err"), err)
 	assert.Equal(t, strings.Repeat("a", 200), string(buf))
 
@@ -126,7 +125,7 @@ func TestChunkedUploadUnsignedTrailer(t *testing.T) {
 	// STREAMING-UNSIGNED-PAYLOAD-TRAILER, as sent by AWS CLI v2 >= 2.23
 	payload := "5\r\nhello\r\n6\r\n world\r\n0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n"
 
-	buf, err := ioutil.ReadAll(newChunkedReader(strings.NewReader(payload)))
+	buf, err := io.ReadAll(newChunkedReader(strings.NewReader(payload)))
 	assert.Equal(t, nil, err)
 	assert.Equal(t, "hello world", string(buf))
 }
@@ -136,7 +135,7 @@ func TestChunkedUploadSignedTrailer(t *testing.T) {
 	payload := "5;chunk-signature=" + sig + "\r\nhello\r\n0;chunk-signature=" + sig + "\r\n" +
 		"x-amz-checksum-crc32:AAAAAA==\r\nx-amz-trailer-signature:" + sig + "\r\n\r\n"
 
-	buf, err := ioutil.ReadAll(newChunkedReader(strings.NewReader(payload)))
+	buf, err := io.ReadAll(newChunkedReader(strings.NewReader(payload)))
 	assert.Equal(t, nil, err)
 	assert.Equal(t, "hello", string(buf))
 }
@@ -172,12 +171,12 @@ func TestChunkedUploadVerifyChecksums(t *testing.T) {
 	for name, sum := range sums {
 		t.Run(name, func(t *testing.T) {
 			payload := "b\r\nhello world\r\n0\r\n" + name + ":" + sum + "\r\n\r\n"
-			buf, err := ioutil.ReadAll(newChunkedReader(strings.NewReader(payload)).verifyTrailer(name))
+			buf, err := io.ReadAll(newChunkedReader(strings.NewReader(payload)).verifyTrailer(name))
 			assert.NoError(t, err)
 			assert.Equal(t, "hello world", string(buf))
 
 			bad := "b\r\nhello worle\r\n0\r\n" + name + ":" + sum + "\r\n\r\n"
-			_, err = ioutil.ReadAll(newChunkedReader(strings.NewReader(bad)).verifyTrailer(name))
+			_, err = io.ReadAll(newChunkedReader(strings.NewReader(bad)).verifyTrailer(name))
 			assert.Equal(t, ErrBadDigest, err)
 		})
 	}
@@ -185,7 +184,7 @@ func TestChunkedUploadVerifyChecksums(t *testing.T) {
 
 func TestChunkedUploadChecksumNotVerifiedUnlessDeclared(t *testing.T) {
 	payload := "5\r\nhello\r\n0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n"
-	buf, err := ioutil.ReadAll(newChunkedReader(strings.NewReader(payload)))
+	buf, err := io.ReadAll(newChunkedReader(strings.NewReader(payload)))
 	assert.NoError(t, err)
 	assert.Equal(t, "hello", string(buf))
 }

@@ -15,7 +15,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"log"
 	"net"
 	"net/http"
@@ -32,8 +31,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cevatbarisyilmaz/ara"
 	"github.com/aws/smithy-go"
+	"github.com/cevatbarisyilmaz/ara"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -79,7 +78,7 @@ func runTestMain(m *testing.M) error {
 	var err error
 
 	if logFile == "" {
-		logOutput, err = ioutil.TempFile("", "gofakes3-*.log")
+		logOutput, err = os.CreateTemp("", "gofakes3-*.log")
 	} else {
 		logOutput, err = os.Create(logFile)
 	}
@@ -276,7 +275,7 @@ func (ts *testServer) backendGetString(bucket, key string, rnge *gofakes3.Object
 	ts.OK(err)
 
 	defer obj.Contents.Close()
-	data, err := ioutil.ReadAll(obj.Contents)
+	data, err := io.ReadAll(obj.Contents)
 	ts.OK(err)
 
 	return string(data)
@@ -292,7 +291,7 @@ func (ts *testServer) s3Client() *s3.Client {
 	}
 	hostname := u.Hostname()
 
-	// In SDK v2, we need to use the actual hostname from the URL 
+	// In SDK v2, we need to use the actual hostname from the URL
 	// instead of hardcoded "127.0.0.1"
 	resolverMap := map[string][]string{
 		fmt.Sprintf("%s.%s", defaultBucket, hostname): {hostname},
@@ -874,7 +873,7 @@ func readBody(tt gofakes3.TT, body interface{}) []byte {
 	case []byte:
 		return body
 	case io.Reader:
-		out, err := ioutil.ReadAll(body)
+		out, err := io.ReadAll(body)
 		tt.OK(err)
 		return out
 	default:
