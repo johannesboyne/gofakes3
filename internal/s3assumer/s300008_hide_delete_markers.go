@@ -44,29 +44,35 @@ func (s S300008HideDeleteMarkers) Run(ctx *Context) error {
 		return fmt.Errorf("expected latest delete marker for key %q", keys[0])
 	}
 
-	// make ordinary list request. It should return only the keys[1].
-	page1, err := client.ListObjects(ctx, &s3.ListObjectsInput{
-		Bucket: bucket,
-		Prefix: aws.String(prefix),
-	})
+	// make ordinary list request across all pages. It should return only keys[1].
+	contents, err := listAllObjects(ctx, client, bucket, prefix)
 	if err != nil {
 		return err
 	}
 
-	l := len(page1.Contents)
+	l := len(contents)
 	if l != 1 {
 		return fmt.Errorf("unexpected number of objects %d but expected %d", l, 1)
 	}
 
-	if aws.ToString(page1.Contents[0].Key) != keys[1] {
-		return fmt.Errorf("unexpected key %q but expected %q", aws.ToString(page1.Contents[0].Key), keys[1])
+	if aws.ToString(contents[0].Key) != keys[1] {
+		return fmt.Errorf("unexpected key %q but expected %q", aws.ToString(contents[0].Key), keys[1])
 	}
 
 	return nil
 }
 
+type versionPageMarker struct {
+	key       string
+	versionID string
+}
+
 func findLatestDeleteMarker(ctx *Context, client *s3.Client, bucket *string, prefix, key string) (bool, error) {
-	var keyMarker, versionIDMarker *string
+	var (
+		keyMarker       *string
+		versionIDMarker *string
+		seen            = map[versionPageMarker]struct{}{}
+	)
 	for {
 		vers, err := client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
 			Bucket:          bucket,
@@ -80,12 +86,64 @@ func findLatestDeleteMarker(ctx *Context, client *s3.Client, bucket *string, pre
 		if hasLatestDeleteMarker(vers.DeleteMarkers, key) {
 			return true, nil
 		}
-		if !aws.ToBool(vers.IsTruncated) || (aws.ToString(vers.NextKeyMarker) == "" && aws.ToString(vers.NextVersionIdMarker) == "") {
+		if !aws.ToBool(vers.IsTruncated) {
 			return false, nil
 		}
+		next := versionPageMarker{
+			key:       aws.ToString(vers.NextKeyMarker),
+			versionID: aws.ToString(vers.NextVersionIdMarker),
+		}
+		if next.key == "" && next.versionID == "" {
+			return false, fmt.Errorf("truncated ListObjectVersions response missing continuation markers")
+		}
+		if _, dup := seen[next]; dup {
+			return false, fmt.Errorf("repeated ListObjectVersions continuation marker (%q, %q)", next.key, next.versionID)
+		}
+		seen[next] = struct{}{}
 		keyMarker = vers.NextKeyMarker
 		versionIDMarker = vers.NextVersionIdMarker
 	}
+}
+
+func listAllObjects(ctx *Context, client *s3.Client, bucket *string, prefix string) ([]s3types.Object, error) {
+	var (
+		all    []s3types.Object
+		marker *string
+		seen   = map[string]struct{}{}
+	)
+	for {
+		page, err := client.ListObjects(ctx, &s3.ListObjectsInput{
+			Bucket: bucket,
+			Prefix: aws.String(prefix),
+			Marker: marker,
+		})
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, page.Contents...)
+		if !aws.ToBool(page.IsTruncated) {
+			return all, nil
+		}
+		next := nextListObjectsMarker(page)
+		if next == "" {
+			return nil, fmt.Errorf("truncated ListObjects response missing continuation marker")
+		}
+		if _, dup := seen[next]; dup {
+			return nil, fmt.Errorf("repeated ListObjects continuation marker %q", next)
+		}
+		seen[next] = struct{}{}
+		marker = aws.String(next)
+	}
+}
+
+func nextListObjectsMarker(page *s3.ListObjectsOutput) string {
+	if next := aws.ToString(page.NextMarker); next != "" {
+		return next
+	}
+	if len(page.Contents) > 0 {
+		return aws.ToString(page.Contents[len(page.Contents)-1].Key)
+	}
+	return ""
 }
 
 func hasLatestDeleteMarker(markers []s3types.DeleteMarkerEntry, key string) bool {

@@ -6,7 +6,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
+	"net/http"
+	"os"
+	"regexp"
 	"slices"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -14,13 +18,15 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+	"github.com/aws/smithy-go/logging"
 )
 
 type Context struct {
 	context.Context
-	config Config
-	rand   *rand.Rand
-	client *s3.Client
+	config    Config
+	rand      *rand.Rand
+	client    *s3.Client
+	logWriter io.Writer
 }
 
 func (c *Context) Config() Config           { return c.config }
@@ -31,6 +37,49 @@ func (c *Context) RandBytes(sz int) []byte {
 	out := make([]byte, sz)
 	c.rand.Read(out)
 	return out
+}
+
+type failingHTTPClient struct {
+	err error
+}
+
+func (f failingHTTPClient) Do(*http.Request) (*http.Response, error) {
+	return nil, f.err
+}
+
+var sensitiveHeaderRE = regexp.MustCompile(`(?im)^((?:authorization|x-amz-security-token)\s*:\s*)[^\r\n]*`)
+
+type redactingLogger struct {
+	out io.Writer
+}
+
+func (l redactingLogger) Logf(classification logging.Classification, format string, v ...interface{}) {
+	msg := sensitiveHeaderRE.ReplaceAllString(fmt.Sprintf(format, v...), "${1}[REDACTED]")
+	fmt.Fprintf(l.out, "%s %s\n", classification, msg)
+}
+
+func newFailingS3Client(c Config, err error) *s3.Client {
+	region := c.S3Region
+	if region == "" {
+		region = "us-east-1"
+	}
+	failCfg := aws.Config{
+		Region:           region,
+		Credentials:      aws.AnonymousCredentials{},
+		RetryMaxAttempts: 1,
+		HTTPClient:       failingHTTPClient{err: fmt.Errorf("load AWS config: %w", err)},
+	}
+	return s3.NewFromConfig(failCfg, func(options *s3.Options) {
+		options.UsePathStyle = c.S3PathStyle
+	})
+}
+
+func (c *Context) verboseLogger() logging.Logger {
+	logOut := c.logWriter
+	if logOut == nil {
+		logOut = os.Stderr
+	}
+	return redactingLogger{out: logOut}
 }
 
 func (c *Context) S3Client() *s3.Client {
@@ -49,7 +98,7 @@ func (c *Context) S3Client() *s3.Client {
 	}
 	cfg, err := awsconfig.LoadDefaultConfig(reqCtx, opts...)
 	if err != nil {
-		cfg = aws.Config{Region: c.config.S3Region}
+		return newFailingS3Client(c.config, err)
 	}
 	if c.config.S3Endpoint != "" && cfg.Credentials != nil {
 		if _, credErr := cfg.Credentials.Retrieve(reqCtx); credErr != nil {
@@ -57,6 +106,7 @@ func (c *Context) S3Client() *s3.Client {
 		}
 	}
 	if c.config.Verbose {
+		cfg.Logger = c.verboseLogger()
 		cfg.ClientLogMode = aws.LogRequestWithBody
 	}
 

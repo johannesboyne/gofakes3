@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math/rand"
@@ -156,6 +157,12 @@ func TestContextS3ClientDefault(t *testing.T) {
 	t.Setenv("AWS_PROFILE", "")
 	t.Setenv("AWS_DEFAULT_PROFILE", "")
 	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", "")
+	t.Setenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "")
+	t.Setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN", "")
+	t.Setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "")
+	t.Setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "")
+	t.Setenv("AWS_ROLE_ARN", "")
 	t.Setenv("AWS_ENDPOINT_URL", "")
 	t.Setenv("AWS_ENDPOINT_URL_S3", "")
 	t.Setenv("AWS_CONFIG_FILE", filepath.Join(tmpDir, "missing-config"))
@@ -204,11 +211,56 @@ func TestContextS3ClientDefault(t *testing.T) {
 		}
 	})
 
+	t.Run("redacts Authorization and X-Amz-Security-Token when Verbose is enabled", func(t *testing.T) {
+		const sessionToken = "synthetic-session-secret-token"
+		t.Setenv("AWS_SESSION_TOKEN", sessionToken)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>`))
+		}))
+		defer srv.Close()
+
+		var logBuf bytes.Buffer
+		ctx := &Context{
+			Context: context.Background(),
+			config: Config{
+				S3Endpoint:  srv.URL,
+				S3Region:    "us-east-1",
+				S3PathStyle: true,
+				Verbose:     true,
+			},
+			rand:      rand.New(rand.NewSource(1)),
+			logWriter: &logBuf,
+		}
+		client := ctx.S3Client()
+		if _, err := client.GetBucketLocation(ctx, &s3.GetBucketLocationInput{Bucket: aws.String("verbose-redact")}); err != nil {
+			t.Fatalf("GetBucketLocation failed: %v", err)
+		}
+		logged := logBuf.String()
+		if !strings.Contains(logged, "Authorization: [REDACTED]") {
+			t.Fatalf("expected redacted Authorization header in verbose log, got:\n%s", logged)
+		}
+		if !strings.Contains(logged, "X-Amz-Security-Token: [REDACTED]") {
+			t.Fatalf("expected redacted X-Amz-Security-Token header in verbose log, got:\n%s", logged)
+		}
+		if strings.Contains(logged, sessionToken) || strings.Contains(logged, "AKIAIOSFODNN7EXAMPLE") || strings.Contains(logged, "Signature=") {
+			t.Fatalf("verbose log leaked sensitive credentials:\n%s", logged)
+		}
+	})
+
 	t.Run("allows credential-free local endpoint probes", func(t *testing.T) {
 		t.Setenv("AWS_ACCESS_KEY_ID", "")
 		t.Setenv("AWS_SECRET_ACCESS_KEY", "")
 
-		ts := httptest.NewServer(gofakes3.New(s3mem.New(), gofakes3.WithLogger(gofakes3.DiscardLog())).Server())
+		var gotAuth string
+		var gotReqs atomic.Int64
+		fake := gofakes3.New(s3mem.New(), gofakes3.WithLogger(gofakes3.DiscardLog())).Server()
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotReqs.Add(1)
+			gotAuth = r.Header.Get("Authorization")
+			fake.ServeHTTP(w, r)
+		}))
 		defer ts.Close()
 
 		ctx := &Context{
@@ -222,6 +274,12 @@ func TestContextS3ClientDefault(t *testing.T) {
 		}
 		if err := (S300006GetBucketLocationNoSuchBucket{}).Run(ctx); err != nil {
 			t.Fatalf("expected credential-free local probe to succeed, got %v", err)
+		}
+		if gotReqs.Load() != 1 {
+			t.Fatalf("expected 1 request to local server, got %d", gotReqs.Load())
+		}
+		if gotAuth != "" {
+			t.Fatalf("expected unsigned request with empty Authorization header, got %q", gotAuth)
 		}
 	})
 
@@ -239,19 +297,29 @@ func TestContextS3ClientDefault(t *testing.T) {
 		}
 	})
 
-	t.Run("falls back when default config fails to load", func(t *testing.T) {
+	t.Run("fails closed without network calls when default config fails to load", func(t *testing.T) {
+		var trapHits atomic.Int64
+		trapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			trapHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer trapSrv.Close()
+
+		t.Setenv("AWS_ENDPOINT_URL_S3", trapSrv.URL)
 		t.Setenv("AWS_MAX_ATTEMPTS", "not-a-number")
 
 		ctx := &Context{
 			Context: context.Background(),
-			config: Config{
-				S3Region: "eu-central-1",
-			},
-			rand: rand.New(rand.NewSource(1)),
+			config:  Config{},
+			rand:    rand.New(rand.NewSource(1)),
 		}
 		client := ctx.S3Client()
-		if client.Options().Region != "eu-central-1" {
-			t.Fatalf("expected fallback region eu-central-1, got %q", client.Options().Region)
+		_, err := client.GetBucketLocation(ctx, &s3.GetBucketLocationInput{Bucket: aws.String("cfg-err-check")})
+		if err == nil || !strings.Contains(err.Error(), "load AWS config") {
+			t.Fatalf("expected load AWS config error, got %v", err)
+		}
+		if trapHits.Load() != 0 {
+			t.Fatalf("expected 0 network hits on config error, got %d", trapHits.Load())
 		}
 	})
 }
@@ -488,6 +556,79 @@ func TestS3AssumerErrorPaths(t *testing.T) {
 		}
 		if pages.Load() != 2 {
 			t.Fatalf("expected 2 ListObjectVersions pages, got %d", pages.Load())
+		}
+	})
+
+	t.Run("S300008 fails on truncated ListObjectVersions missing markers", func(t *testing.T) {
+		ctx := newSeededDeleteStub(t, "missing-ver-markers", func(w http.ResponseWriter, r *http.Request, keys []string) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>true</IsTruncated></ListVersionsResult>`))
+		}, nil)
+		if err := (S300008HideDeleteMarkers{}).Run(ctx); err == nil || !strings.Contains(err.Error(), "missing continuation markers") {
+			t.Fatalf("expected missing continuation markers error, got %v", err)
+		}
+	})
+
+	t.Run("S300008 fails on repeated ListObjectVersions continuation markers", func(t *testing.T) {
+		ctx := newSeededDeleteStub(t, "repeated-ver-markers", func(w http.ResponseWriter, r *http.Request, keys []string) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>true</IsTruncated><NextKeyMarker>same-k</NextKeyMarker><NextVersionIdMarker>same-v</NextVersionIdMarker></ListVersionsResult>`))
+		}, nil)
+		if err := (S300008HideDeleteMarkers{}).Run(ctx); err == nil || !strings.Contains(err.Error(), "repeated ListObjectVersions continuation marker") {
+			t.Fatalf("expected repeated continuation marker error, got %v", err)
+		}
+	})
+
+	t.Run("S300008 checks all ListObjects pages and catches leaked key on page 2", func(t *testing.T) {
+		var listPages atomic.Int64
+		ctx := newSeededDeleteStub(t, "paginated-list-objects",
+			func(w http.ResponseWriter, r *http.Request, keys []string) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><DeleteMarker><Key>` + keys[0] + `</Key><IsLatest>true</IsLatest></DeleteMarker></ListVersionsResult>`))
+			},
+			func(w http.ResponseWriter, r *http.Request, keys []string) {
+				page := listPages.Add(1)
+				w.WriteHeader(http.StatusOK)
+				if page == 1 {
+					_, _ = w.Write([]byte(`<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>true</IsTruncated><Contents><Key>` + keys[1] + `</Key></Contents></ListBucketResult>`))
+					return
+				}
+				if r.URL.Query().Get("marker") != keys[1] {
+					t.Errorf("expected marker %q on page 2, got %q", keys[1], r.URL.Query().Get("marker"))
+				}
+				_, _ = w.Write([]byte(`<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated><Contents><Key>` + keys[0] + `</Key></Contents></ListBucketResult>`))
+			},
+		)
+		if err := (S300008HideDeleteMarkers{}).Run(ctx); err == nil || !strings.Contains(err.Error(), "unexpected number of objects 2") {
+			t.Fatalf("expected error catching leaked deleted key on page 2, got %v", err)
+		}
+	})
+
+	t.Run("S300008 rejects invalid ListObjects pagination", func(t *testing.T) {
+		okVersions := func(w http.ResponseWriter, r *http.Request, keys []string) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><DeleteMarker><Key>` + keys[0] + `</Key><IsLatest>true</IsLatest></DeleteMarker></ListVersionsResult>`))
+		}
+
+		ctxMissing := newSeededDeleteStub(t, "list-missing-marker", okVersions, func(w http.ResponseWriter, r *http.Request, keys []string) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>true</IsTruncated></ListBucketResult>`))
+		})
+		if err := (S300008HideDeleteMarkers{}).Run(ctxMissing); err == nil || !strings.Contains(err.Error(), "missing continuation marker") {
+			t.Fatalf("expected missing ListObjects continuation marker error, got %v", err)
+		}
+
+		ctxRepeated := newSeededDeleteStub(t, "list-repeated-marker", okVersions, func(w http.ResponseWriter, r *http.Request, keys []string) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>true</IsTruncated><NextMarker>loop-marker</NextMarker></ListBucketResult>`))
+		})
+		if err := (S300008HideDeleteMarkers{}).Run(ctxRepeated); err == nil || !strings.Contains(err.Error(), "repeated ListObjects continuation marker") {
+			t.Fatalf("expected repeated ListObjects continuation marker error, got %v", err)
+		}
+
+		ctxListErr := newSeededDeleteStub(t, "list-err", okVersions, nil)
+		if err := (S300008HideDeleteMarkers{}).Run(ctxListErr); err == nil {
+			t.Fatal("expected ListObjects error")
 		}
 	})
 
