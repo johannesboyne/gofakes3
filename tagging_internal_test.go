@@ -2,6 +2,7 @@ package gofakes3
 
 import (
 	"encoding/base64"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -506,7 +507,7 @@ func TestVerifyChecksumHeaders(t *testing.T) {
 			if announced {
 				h.Set("X-Amz-Sdk-Checksum-Algorithm", strings.ToUpper(strings.TrimPrefix(name, "x-amz-checksum-")))
 			}
-			if err := verifyChecksumHeaders(h, body); err != nil {
+			if err := verifyChecksumHeaders(h, "", body); err != nil {
 				t.Errorf("%s, announced %v: %v", name, announced, err)
 			}
 		}
@@ -514,15 +515,15 @@ func TestVerifyChecksumHeaders(t *testing.T) {
 
 		h := http.Header{}
 		h.Set(name, sum(name, []byte("another body")))
-		if err := verifyChecksumHeaders(h, body); !HasErrorCode(err, ErrBadDigest) {
+		if err := verifyChecksumHeaders(h, "", body); !HasErrorCode(err, ErrBadDigest) {
 			t.Errorf("%s of another body: expected BadDigest, got %v", name, err)
 		}
 	}
 	// All of them at once.
-	if err := verifyChecksumHeaders(valid, body); err != nil {
+	if err := verifyChecksumHeaders(valid, "", body); err != nil {
 		t.Errorf("every checksum: %v", err)
 	}
-	if err := verifyChecksumHeaders(http.Header{}, body); err != nil {
+	if err := verifyChecksumHeaders(http.Header{}, "", body); err != nil {
 		t.Errorf("no checksum: %v", err)
 	}
 
@@ -536,11 +537,12 @@ func TestVerifyChecksumHeaders(t *testing.T) {
 		{"another kind than announced", http.Header{"X-Amz-Sdk-Checksum-Algorithm": {"SHA1"}, "X-Amz-Checksum-Crc32": {sum("x-amz-checksum-crc32", body)}}, ErrInvalidDigest},
 		{"unknown algorithm", http.Header{"X-Amz-Sdk-Checksum-Algorithm": {"MD5"}}, ErrInvalidArgument},
 		{"not base64", http.Header{"X-Amz-Checksum-Sha256": {"not base64!"}}, ErrInvalidDigest},
+		{"invalid base64 suffix", http.Header{"X-Amz-Checksum-Crc32": {sum("x-amz-checksum-crc32", body) + "!"}}, ErrInvalidDigest},
 		{"of another length", http.Header{"X-Amz-Checksum-Sha256": {sum("x-amz-checksum-sha1", body)}}, ErrInvalidDigest},
 		{"empty", http.Header{"X-Amz-Checksum-Sha256": {""}}, ErrInvalidDigest},
 		{"twice", http.Header{"X-Amz-Checksum-Crc32": {sum("x-amz-checksum-crc32", body), sum("x-amz-checksum-crc32", body)}}, ErrInvalidDigest},
 	} {
-		if err := verifyChecksumHeaders(tc.header, body); !HasErrorCode(err, tc.code) {
+		if err := verifyChecksumHeaders(tc.header, "", body); !HasErrorCode(err, tc.code) {
 			t.Errorf("%s: expected %s, got %v", tc.name, tc.code, err)
 		}
 	}
@@ -583,6 +585,10 @@ func TestReadTaggingBody(t *testing.T) {
 		{"empty Value", `<Tagging><TagSet><Tag><Key>k</Key><Value></Value></Tag></TagSet></Tagging>`, []Tag{{Key: "k"}}, ""},
 		{"two tags", `<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag><Tag><Key>b</Key><Value>2</Value></Tag></TagSet></Tagging>`, []Tag{{Key: "a", Value: "1"}, {Key: "b", Value: "2"}}, ""},
 		{"other root element", `<TagSet/>`, nil, ErrMalformedXML},
+		{"unknown child in TagSet", `<Tagging><TagSet><Tga><Key>k</Key><Value>v</Value></Tga></TagSet></Tagging>`, nil, ErrMalformedXML},
+		{"unknown child in Tag", `<Tagging><TagSet><Tag><Key>k</Key><Value>v</Value><Extra/></Tag></TagSet></Tagging>`, nil, ErrMalformedXML},
+		{"unknown child in Tagging", `<Tagging><TagSet/><Other/></Tagging>`, nil, ErrMalformedXML},
+		{"duplicate TagSet", `<Tagging><TagSet/><TagSet/></Tagging>`, nil, ErrMalformedXML},
 		{"no body", ``, nil, ErrMalformedXML},
 	} {
 		r := httptest.NewRequest(http.MethodPut, "/bucket/object?tagging", strings.NewReader(tc.body))
@@ -596,5 +602,48 @@ func TestReadTaggingBody(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s: got %v and %v, want %v", tc.name, got, err, tc.want)
 		}
+	}
+}
+
+func TestReadTaggingBodyChunkedTrailer(t *testing.T) {
+	g := &GoFakeS3{integrityCheck: true}
+	xmlBody := `<Tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag></TagSet></Tagging>`
+	h := newChecksumHash("x-amz-checksum-crc32")
+	h.Write([]byte(xmlBody))
+	goodSum := base64.StdEncoding.EncodeToString(h.Sum(nil))
+
+	chunked := func(trailerSum string) *http.Request {
+		payload := fmt.Sprintf("%x\r\n%s\r\n0\r\nx-amz-checksum-crc32:%s\r\n\r\n", len(xmlBody), xmlBody, trailerSum)
+		r := httptest.NewRequest(http.MethodPut, "/bucket/object?tagging", strings.NewReader(payload))
+		r.Header.Set("X-Amz-Content-Sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+		r.Header.Set("X-Amz-Trailer", "x-amz-checksum-crc32")
+		r.Header.Set("X-Amz-Sdk-Checksum-Algorithm", "CRC32")
+		return r
+	}
+
+	got, err := g.readTaggingBody(chunked(goodSum))
+	if err != nil {
+		t.Fatalf("valid chunked tagging failed: %v", err)
+	}
+	if !reflect.DeepEqual(got, []Tag{{Key: "k", Value: "v"}}) {
+		t.Fatalf("got %v, want k=v", got)
+	}
+
+	if _, err := g.readTaggingBody(chunked("AAAAAA==")); !HasErrorCode(err, ErrBadDigest) {
+		t.Fatalf("bad chunked trailer: expected BadDigest, got %v", err)
+	}
+}
+
+func TestWriteMetadataHeadersIgnoresSpoofedTaggingCount(t *testing.T) {
+	h := http.Header{}
+	writeMetadataHeaders(h, map[string]string{
+		"X-Amz-Tagging-Count": "7",
+		"X-Amz-Meta-Foo":      "bar",
+	})
+	if got := h.Get("x-amz-tagging-count"); got != "" {
+		t.Fatalf("expected spoofed x-amz-tagging-count to be omitted, got %q", got)
+	}
+	if got := h["x-amz-meta-foo"]; len(got) != 1 || got[0] != "bar" {
+		t.Fatalf("expected lowercase user metadata, got %v", h)
 	}
 }

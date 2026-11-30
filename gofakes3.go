@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -856,7 +857,17 @@ func (g *GoFakeS3) copyObject(bucket, object string, meta map[string]string, w h
 		return ErrorMessage(ErrInvalidArgument, "X-Amz-Copy-Source must contain bucket and key separated by '/'")
 	}
 	srcBucket := parts[0]
-	srcKey := strings.SplitN(parts[1], "?", 2)[0]
+	keyParts := strings.SplitN(parts[1], "?", 2)
+	srcKey := keyParts[0]
+	if len(keyParts) == 2 {
+		srcQuery, err := url.ParseQuery(keyParts[1])
+		if err != nil {
+			return ErrorInvalidArgument("x-amz-copy-source", source, err.Error())
+		}
+		if srcQuery.Get("versionId") != "" {
+			return ErrNotImplemented
+		}
+	}
 
 	// Only decode the key if we didn't already decode the entire source,
 	// to avoid double-decoding (which corrupts "+" characters).
@@ -883,7 +894,7 @@ func (g *GoFakeS3) copyObject(bucket, object string, meta map[string]string, w h
 
 	var result CopyObjectResult
 	var srcVersionID, dstVersionID VersionID
-	if b, ok := g.storage.(SnapshotCopyBackend); ok {
+	if b, ok := directSnapshotCopyBackend(g.storage); ok {
 		result, srcVersionID, dstVersionID, err = b.CopyObjectSnapshot(CopyRequest{
 			SrcBucket:      srcBucket,
 			SrcKey:         srcKey,
@@ -894,6 +905,9 @@ func (g *GoFakeS3) copyObject(bucket, object string, meta map[string]string, w h
 			ChecksumHeader: checksumHeader,
 		})
 	} else {
+		if checksumHeader != "" {
+			return ErrNotImplemented
+		}
 		result, srcVersionID, err = g.copyObjectNative(srcBucket, srcKey, bucket, object, prepare, dest)
 	}
 	if err != nil {
@@ -908,6 +922,36 @@ func (g *GoFakeS3) copyObject(bucket, object string, meta map[string]string, w h
 	}
 
 	return g.xmlEncoder(w).Encode(result)
+}
+
+var snapshotCopyBackendType = reflect.TypeOf((*SnapshotCopyBackend)(nil)).Elem()
+
+// directSnapshotCopyBackend returns storage as a SnapshotCopyBackend only when
+// it implements the interface itself rather than inheriting it by embedding
+// another SnapshotCopyBackend. A wrapper that embeds a bundled backend and
+// overrides CopyObject or CopyObjectConditional therefore keeps its override.
+func directSnapshotCopyBackend(storage Backend) (SnapshotCopyBackend, bool) {
+	b, ok := storage.(SnapshotCopyBackend)
+	if !ok {
+		return nil, false
+	}
+	t := reflect.TypeOf(storage)
+	if t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+	if t.Kind() == reflect.Struct {
+		for i := 0; i < t.NumField(); i++ {
+			f := t.Field(i)
+			if !f.Anonymous || f.Type.Kind() == reflect.Interface {
+				continue
+			}
+			if f.Type.Implements(snapshotCopyBackendType) ||
+				(f.Type.Kind() != reflect.Ptr && reflect.PointerTo(f.Type).Implements(snapshotCopyBackendType)) {
+				return nil, false
+			}
+		}
+	}
+	return b, true
 }
 
 // copyObjectNative copies with the CopyObject of the backend, or with its
@@ -1455,7 +1499,7 @@ func metadataSize(meta map[string]string) int {
 // Metadata keys from the header names.
 func writeMetadataHeaders(h http.Header, meta map[string]string) {
 	for mk, mv := range meta {
-		if strings.EqualFold(mk, taggingMetaKey) {
+		if strings.EqualFold(mk, taggingMetaKey) || strings.EqualFold(mk, "X-Amz-Tagging-Count") {
 			continue
 		}
 		if strings.HasPrefix(mk, "X-Amz-Meta-") {

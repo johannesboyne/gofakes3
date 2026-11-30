@@ -8,37 +8,45 @@ import (
 
 var _ gofakes3.SnapshotCopyBackend = &Backend{}
 
-// CopyObjectSnapshot copies the current version of an object. A version is
-// never changed once it is stored, apart from its metadata, which is replaced
-// as a whole: what is read of the source under the lock stays one object,
-// whatever is written to the source while the lock is not held.
+// CopyObjectSnapshot copies the current version of an object. For a self-copy
+// (same bucket and key), the backend write lock is held across both source and
+// destination checks so source and destination preconditions always evaluate
+// against the same revision. For cross-key copies, the source snapshot is
+// immutable once read under the read lock.
 func (db *Backend) CopyObjectSnapshot(req gofakes3.CopyRequest) (result gofakes3.CopyObjectResult, srcVersionID, dstVersionID gofakes3.VersionID, err error) {
-	db.lock.RLock()
-	src, srcObj, err := db.copySource(req)
-	db.lock.RUnlock()
-	if err != nil {
-		return result, "", "", err
-	}
+	isSelf := req.SrcBucket == req.DstBucket && req.SrcKey == req.DstKey
 
-	// The lock is not held for the rest of what does not need it.
-	meta, err := req.Prepare(srcObj)
-	if err != nil {
-		return result, "", "", err
-	}
-	if req.ChecksumHeader != "" {
-		checksum := gofakes3.NewChecksumHash(req.ChecksumHeader)
-		if checksum == nil {
-			return result, "", "", gofakes3.ErrorInvalidArgument("x-amz-checksum-algorithm", req.ChecksumHeader, "Unknown checksum algorithm")
-		}
-		checksum.Write(src.body)
-		if meta == nil {
-			meta = map[string]string{}
-		}
-		meta[req.ChecksumHeader] = base64.StdEncoding.EncodeToString(checksum.Sum(nil))
-	}
+	var src *bucketData
+	var srcObj *gofakes3.Object
+	var meta map[string]string
 
-	db.lock.Lock()
-	defer db.lock.Unlock()
+	if isSelf {
+		db.lock.Lock()
+		defer db.lock.Unlock()
+
+		src, srcObj, err = db.copySource(req)
+		if err != nil {
+			return result, "", "", err
+		}
+		meta, err = req.Prepare(srcObj)
+		if err != nil {
+			return result, "", "", err
+		}
+	} else {
+		db.lock.RLock()
+		src, srcObj, err = db.copySource(req)
+		db.lock.RUnlock()
+		if err != nil {
+			return result, "", "", err
+		}
+		meta, err = req.Prepare(srcObj)
+		if err != nil {
+			return result, "", "", err
+		}
+
+		db.lock.Lock()
+		defer db.lock.Unlock()
+	}
 
 	bucket := db.buckets[req.DstBucket]
 	if bucket == nil {
@@ -55,6 +63,20 @@ func (db *Backend) CopyObjectSnapshot(req gofakes3.CopyRequest) (result gofakes3
 		}
 	}
 
+	var checksumVal string
+	if req.ChecksumHeader != "" {
+		checksum := gofakes3.NewChecksumHash(req.ChecksumHeader)
+		if checksum == nil {
+			return result, "", "", gofakes3.ErrorInvalidArgument("x-amz-checksum-algorithm", req.ChecksumHeader, "Unknown checksum algorithm")
+		}
+		checksum.Write(src.body)
+		checksumVal = base64.StdEncoding.EncodeToString(checksum.Sum(nil))
+		if meta == nil {
+			meta = map[string]string{}
+		}
+		meta[req.ChecksumHeader] = checksumVal
+	}
+
 	// The contents are shared with the source: they are not written to.
 	item := &bucketData{
 		name:         req.DstKey,
@@ -68,6 +90,9 @@ func (db *Backend) CopyObjectSnapshot(req gofakes3.CopyRequest) (result gofakes3
 	result = gofakes3.CopyObjectResult{
 		ETag:         gofakes3.FormatETag(src.hash),
 		LastModified: gofakes3.NewContentTime(item.lastModified),
+	}
+	if checksumVal != "" {
+		result.SetChecksum(req.ChecksumHeader, checksumVal)
 	}
 	return result, srcObj.VersionID, bucket.resolvedVersionID(item), nil
 }

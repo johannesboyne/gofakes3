@@ -56,16 +56,18 @@ func (db *Backend) CopyObjectSnapshot(req gofakes3.CopyRequest) (result gofakes3
 			}
 		}
 
+		var checksumVal string
 		if req.ChecksumHeader != "" {
 			checksum := gofakes3.NewChecksumHash(req.ChecksumHeader)
 			if checksum == nil {
 				return gofakes3.ErrorInvalidArgument("x-amz-checksum-algorithm", req.ChecksumHeader, "Unknown checksum algorithm")
 			}
 			checksum.Write(t.Contents)
+			checksumVal = base64.StdEncoding.EncodeToString(checksum.Sum(nil))
 			if meta == nil {
 				meta = map[string]string{}
 			}
-			meta[req.ChecksumHeader] = base64.StdEncoding.EncodeToString(checksum.Sum(nil))
+			meta[req.ChecksumHeader] = checksumVal
 		}
 
 		data, err := bson.Marshal(&boltObject{
@@ -86,6 +88,9 @@ func (db *Backend) CopyObjectSnapshot(req gofakes3.CopyRequest) (result gofakes3
 		result = gofakes3.CopyObjectResult{
 			ETag:         gofakes3.FormatETag(t.Hash),
 			LastModified: gofakes3.NewContentTime(mod),
+		}
+		if checksumVal != "" {
+			result.SetChecksum(req.ChecksumHeader, checksumVal)
 		}
 		return nil
 	})

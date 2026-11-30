@@ -141,21 +141,10 @@ func (g *GoFakeS3) deleteObjectTagging(bucket, object string, versionID VersionI
 	return g.setObjectTags(bucket, object, versionID, "", http.StatusNoContent, w)
 }
 
-// taggingRequest is the body of PutObjectTagging. The elements S3 requires are
-// pointers, which tells a missing element from an empty one.
-type taggingRequest struct {
-	XMLName xml.Name `xml:"Tagging"`
-	TagSet  *struct {
-		Tags []struct {
-			Key   *string `xml:"Key"`
-			Value *string `xml:"Value"`
-		} `xml:"Tag"`
-	} `xml:"TagSet"`
-}
-
 // readTaggingBody reads the tag set of a PutObjectTagging request. Like
 // PutObject, it checks the body against Content-MD5 if the header is there,
-// and against the checksums that the request declares.
+// and against the checksums that the request declares (in headers or aws-chunked
+// trailers).
 func (g *GoFakeS3) readTaggingBody(r *http.Request) ([]Tag, error) {
 	var md5Base64 string
 	if g.integrityCheck {
@@ -166,19 +155,30 @@ func (g *GoFakeS3) readTaggingBody(r *http.Request) ([]Tag, error) {
 		}
 	}
 
-	rdr, err := newHashingReader(r.Body, md5Base64)
+	var reader io.Reader = r.Body
+	var trailer string
+	if isStreamingPayload(r.Header.Get("X-Amz-Content-Sha256")) {
+		trailer = r.Header.Get("X-Amz-Trailer")
+		cr := newChunkedReader(r.Body)
+		if g.integrityCheck && trailer != "" {
+			cr.verifyTrailer(trailer)
+		}
+		reader = cr
+	}
+
+	rdr, err := newHashingReader(reader, md5Base64)
 	if err != nil {
 		return nil, err
 	}
-	// The digest is compared when the body ends, so the error of a mismatch
-	// comes out of this read.
+	// The digest (and any chunked checksum trailer) is compared when the body
+	// ends, so the error of a mismatch comes out of this read.
 	body, err := io.ReadAll(rdr)
 	if err != nil {
 		return nil, err
 	}
 
 	if g.integrityCheck {
-		if err := verifyChecksumHeaders(r.Header, body); err != nil {
+		if err := verifyChecksumHeaders(r.Header, trailer, body); err != nil {
 			return nil, err
 		}
 	}
@@ -188,14 +188,23 @@ func (g *GoFakeS3) readTaggingBody(r *http.Request) ([]Tag, error) {
 
 // verifyChecksumHeaders checks a request body against the x-amz-checksum-*
 // headers of the request. A checksum that x-amz-sdk-checksum-algorithm
-// announces has to be there.
-func verifyChecksumHeaders(h http.Header, body []byte) error {
+// announces has to be present in the headers or declared as a chunked trailer.
+func verifyChecksumHeaders(h http.Header, trailer string, body []byte) error {
+	trailerHas := func(name string) bool {
+		for _, part := range strings.Split(trailer, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), name) {
+				return true
+			}
+		}
+		return false
+	}
+
 	if algorithm := h.Get("X-Amz-Sdk-Checksum-Algorithm"); algorithm != "" {
 		name := "x-amz-checksum-" + strings.ToLower(algorithm)
 		if newChecksumHash(name) == nil {
 			return ErrorInvalidArgument("x-amz-sdk-checksum-algorithm", algorithm, "Unknown checksum algorithm")
 		}
-		if h.Get(name) == "" {
+		if h.Get(name) == "" && !trailerHas(name) {
 			return ErrorMessagef(ErrInvalidDigest, "The request declares the checksum algorithm %s but has no %s header", algorithm, name)
 		}
 	}
@@ -208,10 +217,13 @@ func verifyChecksumHeaders(h http.Header, body []byte) error {
 
 		hash := newChecksumHash(name)
 		var want []byte
+		var decodeErr error
 		if len(values) == 1 {
-			want, _ = base64.StdEncoding.DecodeString(values[0])
+			want, decodeErr = base64.StdEncoding.DecodeString(values[0])
+		} else {
+			decodeErr = ErrInvalidDigest
 		}
-		if len(want) != hash.Size() {
+		if decodeErr != nil || len(want) != hash.Size() {
 			return ErrorMessagef(ErrInvalidDigest, "The value of the %s header is not valid", name)
 		}
 
@@ -224,10 +236,10 @@ func verifyChecksumHeaders(h http.Header, body []byte) error {
 }
 
 // parseTaggingXML reads a Tagging document, the body of PutObjectTagging. A
-// Tagging without a TagSet, or a Tag without a Key or a Value, is malformed;
-// an empty TagSet is how a client removes all tags. Nothing may come after
-// the document but white space and comments, and nothing but that, the XML
-// declaration and a document type before it.
+// Tagging without a TagSet, an unknown child element, or a Tag without both
+// Key and Value is malformed; an empty TagSet is how a client removes all tags.
+// Nothing may come after the document but white space and comments, and nothing
+// but that, the XML declaration and a document type before it.
 func parseTaggingXML(body []byte) ([]Tag, error) {
 	malformed := func(err error) error {
 		if err == nil || err == io.EOF {
@@ -257,8 +269,12 @@ func parseTaggingXML(body []byte) ([]Tag, error) {
 		}
 	}
 
-	var in taggingRequest
-	if err := dec.DecodeElement(&in, root); err != nil {
+	if root.Name.Local != "Tagging" {
+		return nil, malformed(nil)
+	}
+
+	tags, err := decodeTaggingElement(dec)
+	if err != nil {
 		return nil, malformed(err)
 	}
 
@@ -280,18 +296,118 @@ func parseTaggingXML(body []byte) ([]Tag, error) {
 		}
 	}
 
-	if in.TagSet == nil {
-		return nil, malformed(nil)
-	}
-
-	tags := make([]Tag, 0, len(in.TagSet.Tags))
-	for _, tag := range in.TagSet.Tags {
-		if tag.Key == nil || tag.Value == nil {
-			return nil, malformed(nil)
-		}
-		tags = append(tags, Tag{Key: *tag.Key, Value: *tag.Value})
-	}
 	return tags, nil
+}
+
+func decodeTaggingElement(dec *xml.Decoder) ([]Tag, error) {
+	var tags []Tag
+	sawTagSet := false
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		switch tok := tok.(type) {
+		case xml.EndElement:
+			if !sawTagSet {
+				return nil, ErrMalformedXML
+			}
+			return tags, nil
+		case xml.StartElement:
+			if tok.Name.Local != "TagSet" || sawTagSet {
+				return nil, ErrMalformedXML
+			}
+			sawTagSet = true
+			tags, err = decodeTagSetElement(dec)
+			if err != nil {
+				return nil, err
+			}
+		case xml.CharData:
+			if len(bytes.TrimSpace(tok)) != 0 {
+				return nil, ErrMalformedXML
+			}
+		case xml.Comment:
+		default:
+			return nil, ErrMalformedXML
+		}
+	}
+}
+
+func decodeTagSetElement(dec *xml.Decoder) ([]Tag, error) {
+	tags := []Tag{}
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		switch tok := tok.(type) {
+		case xml.EndElement:
+			return tags, nil
+		case xml.StartElement:
+			if tok.Name.Local != "Tag" {
+				return nil, ErrMalformedXML
+			}
+			tag, err := decodeTagElement(dec)
+			if err != nil {
+				return nil, err
+			}
+			tags = append(tags, tag)
+		case xml.CharData:
+			if len(bytes.TrimSpace(tok)) != 0 {
+				return nil, ErrMalformedXML
+			}
+		case xml.Comment:
+		default:
+			return nil, ErrMalformedXML
+		}
+	}
+}
+
+func decodeTagElement(dec *xml.Decoder) (Tag, error) {
+	var key, value *string
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return Tag{}, err
+		}
+		switch tok := tok.(type) {
+		case xml.EndElement:
+			if key == nil || value == nil {
+				return Tag{}, ErrMalformedXML
+			}
+			return Tag{Key: *key, Value: *value}, nil
+		case xml.StartElement:
+			switch tok.Name.Local {
+			case "Key":
+				if key != nil {
+					return Tag{}, ErrMalformedXML
+				}
+				var s string
+				if err := dec.DecodeElement(&s, &tok); err != nil {
+					return Tag{}, err
+				}
+				key = &s
+			case "Value":
+				if value != nil {
+					return Tag{}, ErrMalformedXML
+				}
+				var s string
+				if err := dec.DecodeElement(&s, &tok); err != nil {
+					return Tag{}, err
+				}
+				value = &s
+			default:
+				return Tag{}, ErrMalformedXML
+			}
+		case xml.CharData:
+			if len(bytes.TrimSpace(tok)) != 0 {
+				return Tag{}, ErrMalformedXML
+			}
+		case xml.Comment:
+		default:
+			return Tag{}, ErrMalformedXML
+		}
+	}
 }
 
 // setObjectTags replaces the tags of an object with tags, as encoded by

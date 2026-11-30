@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/spf13/afero"
 )
@@ -62,6 +63,16 @@ func (ms *metaStore) metaPath(bucket string, object string) metaPath {
 	h.Write([]byte(object))
 	object = strings.Replace(object, "/", "_", -1)
 	object = strings.Replace(object, "\\", "_", -1)
+	// Keep the filename well below the 255-byte NAME_MAX limit on POSIX file
+	// systems while hashing the full key above to avoid collisions.
+	const maxPrefixLen = 200
+	if len(object) > maxPrefixLen {
+		n := maxPrefixLen
+		for n > 0 && !utf8.RuneStart(object[n]) {
+			n--
+		}
+		object = object[:n]
+	}
 
 	return metaPath{bucket, object + "-" + hex.EncodeToString(h.Sum(nil))}
 }
@@ -103,22 +114,32 @@ func (ms *metaStore) loadMeta(bucket string, object string, size int64, mtime ti
 	return &meta, nil
 }
 
+// stageMeta marshals and writes metadata to a temporary file next to its final
+// location, ready to be renamed into place.
+func (ms *metaStore) stageMeta(path metaPath, meta *Metadata) (tmpName, fullPath string, err error) {
+	bts, err := json.Marshal(meta)
+	if err != nil {
+		return "", "", err
+	}
+
+	fullPath = path.FilePath()
+	dir := filepath.Dir(fullPath)
+	if err := ms.fs.MkdirAll(dir, 0777); err != nil {
+		return "", "", err
+	}
+
+	tmpName, err = writeTemp(ms.fs, dir, metaTempPattern, 0666, bytes.NewReader(bts))
+	if err != nil {
+		return "", "", err
+	}
+	return tmpName, fullPath, nil
+}
+
 // saveMeta stores the metadata of an object. It writes a new file next to the
 // stored metadata and renames it over that, so a write that fails or stops
 // halfway leaves the previous metadata as it was.
 func (ms *metaStore) saveMeta(path metaPath, meta *Metadata) error {
-	bts, err := json.Marshal(meta)
-	if err != nil {
-		return err
-	}
-
-	fullPath := path.FilePath()
-	dir := filepath.Dir(fullPath)
-	if err := ms.fs.MkdirAll(dir, 0777); err != nil {
-		return err
-	}
-
-	tmpName, err := writeTemp(ms.fs, dir, metaTempPattern, bytes.NewReader(bts))
+	tmpName, fullPath, err := ms.stageMeta(path, meta)
 	if err != nil {
 		return err
 	}

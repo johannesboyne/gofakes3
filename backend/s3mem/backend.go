@@ -510,6 +510,8 @@ func (db *Backend) ListBucketVersions(
 	var truncated = false
 	var first = true
 	var cnt int64 = 0
+	var lastKey string
+	var lastVersionID gofakes3.VersionID
 
 	// FIXME: The S3 docs have this to say on the topic of result ordering:
 	//   "The following request returns objects in the order they were stored,
@@ -537,7 +539,13 @@ func (db *Backend) ListBucketVersions(
 		versions := iter.Value().(*bucketObject).Iterator()
 		if first {
 			if page.VersionIDMarker != "" {
-				if !versions.Seek(page.VersionIDMarker) {
+				seekID := page.VersionIDMarker
+				if seekID == nullVersionID {
+					if nv := object.nullVersion(); nv != nil {
+						seekID = nv.versionID
+					}
+				}
+				if !versions.Seek(seekID) {
 					// FIXME: log
 					return result, gofakes3.ErrInternal
 				}
@@ -573,6 +581,12 @@ func (db *Backend) ListBucketVersions(
 				result.Versions = append(result.Versions, resultVer)
 			}
 
+			lastKey = version.name
+			lastVersionID = bucket.resolvedVersionID(version)
+			if lastVersionID == "" {
+				lastVersionID = nullVersionID
+			}
+
 			cnt++
 			if page.MaxKeys > 0 && cnt >= page.MaxKeys {
 				truncated = versions.Next()
@@ -583,6 +597,10 @@ func (db *Backend) ListBucketVersions(
 
 done:
 	result.IsTruncated = truncated || iter.Next()
+	if result.IsTruncated {
+		result.NextKeyMarker = lastKey
+		result.NextVersionIDMarker = lastVersionID
+	}
 
 	return result, nil
 }

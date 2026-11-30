@@ -63,12 +63,14 @@ type bucketObjectIterator struct {
 }
 
 func (b *bucketObjectIterator) Seek(key gofakes3.VersionID) bool {
-	if b.iter.Seek(key) {
+	if b.iter != nil && b.iter.Seek(key) {
 		return true
 	}
 
 	b.iter = nil
 	if b.data != nil && b.data.versionID == key {
+		b.data = nil
+		b.done = true
 		return true
 	}
 

@@ -44,9 +44,10 @@ func (db *SingleBucketBackend) CopyObjectSnapshot(req gofakes3.CopyRequest) (res
 		dstInfo: func() (*gofakes3.ConditionalObjectInfo, error) {
 			return db.getConditionalObjectInfo(req.DstBucket, req.DstKey)
 		},
-		save: func(meta *Metadata) error {
+		metaFs: db.metaStore.fs,
+		stageMeta: func(meta *Metadata) (string, string, error) {
 			meta.File = req.DstKey
-			return db.metaStore.saveMeta(db.metaStore.metaPath(req.DstBucket, req.DstKey), meta)
+			return db.metaStore.stageMeta(db.metaStore.metaPath(req.DstBucket, req.DstKey), meta)
 		},
 	})
 	return result, "", "", err
@@ -80,9 +81,10 @@ func (db *MultiBucketBackend) CopyObjectSnapshot(req gofakes3.CopyRequest) (resu
 		dstInfo: func() (*gofakes3.ConditionalObjectInfo, error) {
 			return db.getConditionalObjectInfo(req.DstBucket, req.DstKey)
 		},
-		save: func(meta *Metadata) error {
+		metaFs: db.metaStore.fs,
+		stageMeta: func(meta *Metadata) (string, string, error) {
 			meta.File = dstPath
-			return db.metaStore.saveMeta(db.metaStore.metaPath(req.DstBucket, req.DstKey), meta)
+			return db.metaStore.stageMeta(db.metaStore.metaPath(req.DstBucket, req.DstKey), meta)
 		},
 	})
 	return result, "", "", err
@@ -101,8 +103,9 @@ type snapshotCopy struct {
 	srcMeta func(size int64, mtime time.Time) (*Metadata, error)
 	// dstInfo describes the destination for the conditions of the request.
 	dstInfo func() (*gofakes3.ConditionalObjectInfo, error)
-	// save stores the metadata of the destination.
-	save func(meta *Metadata) error
+	// metaFs and stageMeta stage the destination metadata before publication.
+	metaFs    afero.Fs
+	stageMeta func(meta *Metadata) (tmpName, dstPath string, err error)
 }
 
 // copySnapshot is CopyObjectSnapshot for a backend that holds its lock.
@@ -170,10 +173,11 @@ func copySnapshot(req gofakes3.CopyRequest, c snapshotCopy) (result gofakes3.Cop
 		}
 	}
 
-	// As in PutObject, the destination is written next to where it belongs
-	// and renamed into place. This also makes it safe to copy an object onto
+	// As in PutObject, the destination and its metadata are both staged and
+	// published together. This also makes it safe to copy an object onto
 	// itself: the source is read to its end before its name gets the copy.
-	tmpName, err := writeTemp(c.fs, dstDir, objectTempPattern, src, hashes...)
+	perm := existingPerm(c.fs, c.dstPath)
+	tmpName, err := writeTemp(c.fs, dstDir, objectTempPattern, perm, src, hashes...)
 	// Some systems do not replace a file that is open.
 	srcOpen = false
 	if closeErr := src.Close(); err == nil && closeErr != nil {
@@ -183,35 +187,44 @@ func copySnapshot(req gofakes3.CopyRequest, c snapshotCopy) (result gofakes3.Cop
 	if err != nil {
 		return result, err
 	}
-	if err := publish(c.fs, tmpName, c.dstPath); err != nil {
-		return result, err
-	}
 
-	dstStat, err := c.fs.Stat(c.dstPath)
+	dstStat, err := c.fs.Stat(tmpName)
 	if err != nil {
+		c.fs.Remove(tmpName)
 		return result, err
 	}
 
 	if meta == nil {
 		meta = map[string]string{}
 	}
+	var checksumVal string
 	if checksum != nil {
-		meta[req.ChecksumHeader] = base64.StdEncoding.EncodeToString(checksum.Sum(nil))
+		checksumVal = base64.StdEncoding.EncodeToString(checksum.Sum(nil))
+		meta[req.ChecksumHeader] = checksumVal
 	}
 
 	// The hash is the one of the bytes that were copied.
 	sum := hasher.Sum(nil)
-	if err := c.save(&Metadata{
+	tmpMeta, dstMeta, err := c.stageMeta(&Metadata{
 		Hash:    sum,
 		Meta:    meta,
 		Size:    dstStat.Size(),
 		ModTime: dstStat.ModTime(),
-	}); err != nil {
+	})
+	if err != nil {
+		c.fs.Remove(tmpName)
+		return result, err
+	}
+	if err := publishPair(c.fs, tmpName, c.dstPath, c.metaFs, tmpMeta, dstMeta); err != nil {
 		return result, err
 	}
 
-	return gofakes3.CopyObjectResult{
+	result = gofakes3.CopyObjectResult{
 		ETag:         gofakes3.FormatETag(sum),
 		LastModified: gofakes3.NewContentTime(dstStat.ModTime()),
-	}, nil
+	}
+	if checksumVal != "" {
+		result.SetChecksum(req.ChecksumHeader, checksumVal)
+	}
+	return result, nil
 }

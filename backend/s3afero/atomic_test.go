@@ -147,35 +147,36 @@ func TestPutObjectFailedRead(t *testing.T) {
 }
 
 // The files that are written before they are renamed into place have short
-// names of their own. A name made of the name of the object, or of its
-// metadata, with something added is too long for a file system once the key
-// is long: the metadata of a key of 220 bytes has a name of 253.
+// names of their own, and metadata filenames stay bounded well under 255 bytes
+// even for long keys (including 220-byte and 223-byte keys).
 func TestLongKey(t *testing.T) {
 	for _, b := range taggingBackends(t) {
 		t.Run(b.name, func(t *testing.T) {
-			key := strings.Repeat("k", 220)
-			if name := newMetaStore(afero.NewMemMapFs(), nil).metaPath("test", key).object; len(name) != 253 {
-				t.Fatalf("the metadata of the key has a name of %d bytes", len(name))
-			}
+			for _, length := range []int{220, 223} {
+				key := strings.Repeat("k", length)
+				if name := newMetaStore(afero.NewMemMapFs(), nil).metaPath("test", key).object; len(name) > 233 {
+					t.Fatalf("the metadata of the %d-byte key has a name of %d bytes", length, len(name))
+				}
 
-			b.put(t, key, "hello", map[string]string{"X-Amz-Tagging": "a=1"})
-			b.assertTagging(t, key, "", "a=1")
+				b.put(t, key, "hello", map[string]string{"X-Amz-Tagging": "a=1"})
+				b.assertTagging(t, key, "", "a=1")
 
-			if _, err := b.SetObjectTagging("test", key, "", "b=2"); err != nil {
-				t.Fatalf("SetObjectTagging: %v", err)
-			}
-			b.assertTagging(t, key, "", "b=2")
+				if _, err := b.SetObjectTagging("test", key, "", "b=2"); err != nil {
+					t.Fatalf("SetObjectTagging: %v", err)
+				}
+				b.assertTagging(t, key, "", "b=2")
 
-			b.put(t, key, "replaced", map[string]string{"X-Amz-Tagging": "c=3"})
-			if body, _ := b.get(t, key); body != "replaced" {
-				t.Fatalf("got %q", body)
-			}
-			b.assertTagging(t, key, "", "c=3")
+				b.put(t, key, "replaced", map[string]string{"X-Amz-Tagging": "c=3"})
+				if body, _ := b.get(t, key); body != "replaced" {
+					t.Fatalf("got %q", body)
+				}
+				b.assertTagging(t, key, "", "c=3")
 
-			if _, err := b.CopyObject("test", key, "test", key, map[string]string{"X-Amz-Tagging": "d=4"}); err != nil {
-				t.Fatalf("CopyObject: %v", err)
+				if _, err := b.CopyObject("test", key, "test", key, map[string]string{"X-Amz-Tagging": "d=4"}); err != nil {
+					t.Fatalf("CopyObject: %v", err)
+				}
+				b.assertTagging(t, key, "", "d=4")
 			}
-			b.assertTagging(t, key, "", "d=4")
 			b.assertNoTempFiles(t)
 		})
 	}
@@ -267,5 +268,65 @@ func TestPutObjectFileMode(t *testing.T) {
 	}
 	if got.Mode() != want.Mode() {
 		t.Fatalf("the file of the object has the mode %v, and a file written to the directory has %v", got.Mode(), want.Mode())
+	}
+
+	// Overwriting an existing file preserves stricter permissions (e.g. 0600).
+	if err := os.Chmod(filepath.Join(dir, "k"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := single.PutObject("test", "k", nil, strings.NewReader("world"), 5, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err = os.Stat(filepath.Join(dir, "k"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Mode().Perm() != 0600 {
+		t.Fatalf("overwrite changed mode to %o, want 0600", got.Mode().Perm())
+	}
+}
+
+// If publishing metadata fails during PutObject, the previous object bytes and
+// tags stay intact.
+func TestPutObjectRollsBackWhenMetaRenameFails(t *testing.T) {
+	dir := t.TempDir()
+	metaDir := t.TempDir()
+	osFs, err := FsPath(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	osMetaFs, err := FsPath(metaDir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	single, err := SingleBucket("test", osFs, osMetaFs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := single.PutObject("test", "k", map[string]string{"X-Amz-Tagging": "a=1"}, strings.NewReader("original"), 8, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	failed := errors.New("meta rename failed")
+	single.metaStore.fs = renameFailFs{Fs: osMetaFs, failed: failed}
+	if _, err := single.PutObject("test", "k", map[string]string{"X-Amz-Tagging": "b=2"}, strings.NewReader("replacement"), 11, nil); !errors.Is(err, failed) {
+		t.Fatalf("expected %v, got %v", failed, err)
+	}
+	single.metaStore.fs = osMetaFs
+
+	obj, err := single.GetObject("test", "k", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(obj.Contents)
+	obj.Contents.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != "original" {
+		t.Fatalf("body after failed meta rename = %q, want original", body)
+	}
+	if obj.Metadata["X-Amz-Tagging"] != "a=1" {
+		t.Fatalf("tags after failed meta rename = %q, want a=1", obj.Metadata["X-Amz-Tagging"])
 	}
 }

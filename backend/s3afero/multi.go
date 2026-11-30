@@ -461,21 +461,19 @@ func (db *MultiBucketBackend) PutObject(
 		}
 	}
 
-	// The contents are written to a file of their own and renamed into
-	// place. Writing over the file of the object would leave a reader that
-	// has it open with a part of the old contents and a part of the new, and
-	// the object destroyed if the write fails.
+	// The contents and metadata are both staged in temporary files and then
+	// published together so a reader never sees torn writes and a metadata
+	// failure never leaves new bytes paired with old metadata.
 	hasher := md5.New()
-	tmpName, err := writeTemp(db.bucketFs, objectDir, objectTempPattern, input, hasher)
+	perm := existingPerm(db.bucketFs, objectFilePath)
+	tmpName, err := writeTemp(db.bucketFs, objectDir, objectTempPattern, perm, input, hasher)
 	if err != nil {
-		return result, err
-	}
-	if err := publish(db.bucketFs, tmpName, objectFilePath); err != nil {
 		return result, err
 	}
 
-	stat, err := db.bucketFs.Stat(objectFilePath)
+	stat, err := db.bucketFs.Stat(tmpName)
 	if err != nil {
+		db.bucketFs.Remove(tmpName)
 		return result, err
 	}
 
@@ -486,7 +484,12 @@ func (db *MultiBucketBackend) PutObject(
 		Size:    stat.Size(),
 		ModTime: stat.ModTime(),
 	}
-	if err := db.metaStore.saveMeta(db.metaStore.metaPath(bucketName, objectName), storedMeta); err != nil {
+	tmpMeta, dstMeta, err := db.metaStore.stageMeta(db.metaStore.metaPath(bucketName, objectName), storedMeta)
+	if err != nil {
+		db.bucketFs.Remove(tmpName)
+		return result, err
+	}
+	if err := publishPair(db.bucketFs, tmpName, objectFilePath, db.metaStore.fs, tmpMeta, dstMeta); err != nil {
 		return result, err
 	}
 

@@ -355,21 +355,19 @@ func (db *SingleBucketBackend) PutObject(
 		}
 	}
 
-	// The contents are written to a file of their own and renamed into
-	// place. Writing over the file of the object would leave a reader that
-	// has it open with a part of the old contents and a part of the new, and
-	// the object destroyed if the write fails.
+	// The contents and metadata are both staged in temporary files and then
+	// published together so a reader never sees torn writes and a metadata
+	// failure never leaves new bytes paired with old metadata.
 	hasher := md5.New()
-	tmpName, err := writeTemp(db.fs, objectDir, objectTempPattern, input, hasher)
+	perm := existingPerm(db.fs, objectFilePath)
+	tmpName, err := writeTemp(db.fs, objectDir, objectTempPattern, perm, input, hasher)
 	if err != nil {
-		return result, err
-	}
-	if err := publish(db.fs, tmpName, objectFilePath); err != nil {
 		return result, err
 	}
 
-	stat, err := db.fs.Stat(objectFilePath)
+	stat, err := db.fs.Stat(tmpName)
 	if err != nil {
+		db.fs.Remove(tmpName)
 		return result, err
 	}
 
@@ -380,7 +378,12 @@ func (db *SingleBucketBackend) PutObject(
 		Size:    stat.Size(),
 		ModTime: stat.ModTime(),
 	}
-	if err := db.metaStore.saveMeta(db.metaStore.metaPath(bucketName, objectName), storedMeta); err != nil {
+	tmpMeta, dstMeta, err := db.metaStore.stageMeta(db.metaStore.metaPath(bucketName, objectName), storedMeta)
+	if err != nil {
+		db.fs.Remove(tmpName)
+		return result, err
+	}
+	if err := publishPair(db.fs, tmpName, objectFilePath, db.metaStore.fs, tmpMeta, dstMeta); err != nil {
 		return result, err
 	}
 

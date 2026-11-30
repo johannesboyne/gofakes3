@@ -631,12 +631,16 @@ func TestCopyObjectChecksumAlgorithm(t *testing.T) {
 		}
 
 		// REPLACE with a Cache-Control of the request and another checksum.
-		_, err = svc.CopyObject(ctx, &s3.CopyObjectInput{
+		copyOut, err := svc.CopyObject(ctx, &s3.CopyObjectInput{
 			Bucket: bucket, Key: aws.String("replaced"), CopySource: aws.String(defaultBucket + "/src"),
 			MetadataDirective: s3types.MetadataDirectiveReplace, CacheControl: aws.String("max-age=60"),
 			ChecksumAlgorithm: s3types.ChecksumAlgorithmSha256,
 		})
 		ts.OK(err)
+		if aws.ToString(copyOut.CopyObjectResult.ChecksumSHA256) != sha256Base64(body) {
+			t.Fatalf("REPLACE CopyObjectResult.ChecksumSHA256 = %q, want %q",
+				aws.ToString(copyOut.CopyObjectResult.ChecksumSHA256), sha256Base64(body))
+		}
 		out = head("replaced")
 		if aws.ToString(out.CacheControl) != "max-age=60" || out.ContentLanguage != nil || len(out.Metadata) != 0 {
 			t.Fatalf("REPLACE: got Cache-Control %q, Content-Language %q and metadata %v",
@@ -682,9 +686,9 @@ func TestCopyObjectChecksumAlgorithm(t *testing.T) {
 	})
 }
 
-// A backend that copies natively is not asked for a checksum, which would be
-// of contents the server does not see. The checksum of the source is not kept
-// either: another kind was asked for.
+// A backend that copies natively cannot compute a requested checksum algorithm
+// because the copied bytes do not pass through the HTTP handler, so the
+// request is rejected with 501 before mutating the destination.
 func TestCopyObjectNativeChecksumAlgorithm(t *testing.T) {
 	backend := &nativeCopyBackend{Backend: s3mem.New()}
 	ts := newTestServer(t, withBackend(backend))
@@ -699,14 +703,83 @@ func TestCopyObjectNativeChecksumAlgorithm(t *testing.T) {
 	_, err = svc.CopyObject(ctx, &s3.CopyObjectInput{
 		Bucket: aws.String(defaultBucket), Key: aws.String("dst"), CopySource: aws.String(defaultBucket + "/src"), ChecksumAlgorithm: s3types.ChecksumAlgorithmSha256,
 	})
+	assertErrorStatus(t, "native copy with x-amz-checksum-algorithm", err, gofakes3.ErrNotImplemented, http.StatusNotImplemented)
+	if exists, _ := ts.backendObjectExists(defaultBucket, "dst"); exists {
+		t.Fatal("unsupported checksum copy created destination")
+	}
+}
+
+type embeddedMemCopyOverride struct {
+	*s3mem.Backend
+	copyCalls int
+	condCalls int
+}
+
+func (b *embeddedMemCopyOverride) CopyObject(srcBucket, srcKey, dstBucket, dstKey string, meta map[string]string) (gofakes3.CopyObjectResult, error) {
+	b.copyCalls++
+	return gofakes3.CopyObjectResult{}, gofakes3.ErrNotImplemented
+}
+
+func (b *embeddedMemCopyOverride) PutObjectConditional(bucket, key string, meta map[string]string, input io.Reader, size int64, conditions *gofakes3.WriteConditions) (gofakes3.PutObjectResult, error) {
+	return b.Backend.PutObject(bucket, key, meta, input, size, nil)
+}
+
+func (b *embeddedMemCopyOverride) CopyObjectConditional(srcBucket, srcKey, dstBucket, dstKey string, meta map[string]string, conditions *gofakes3.WriteConditions) (gofakes3.CopyObjectResult, error) {
+	b.condCalls++
+	return gofakes3.CopyObjectResult{}, gofakes3.ErrNotImplemented
+}
+
+// Embedding a concrete SnapshotCopyBackend (such as *s3mem.Backend) and
+// overriding CopyObject or CopyObjectConditional must still invoke the
+// overrides rather than inheriting CopyObjectSnapshot.
+func TestCopyObjectConcreteEmbeddedOverride(t *testing.T) {
+	backend := &embeddedMemCopyOverride{Backend: s3mem.New()}
+	ts := newTestServer(t, withBackend(backend))
+	defer ts.Close()
+	svc := ts.s3Client()
+	ctx := context.TODO()
+
+	ts.backendPutString(defaultBucket, "src", nil, "hello")
+
+	_, err := svc.CopyObject(ctx, &s3.CopyObjectInput{
+		Bucket: aws.String(defaultBucket), Key: aws.String("dst1"), CopySource: aws.String(defaultBucket + "/src"),
+	})
+	assertErrorStatus(t, "embedded override CopyObject", err, gofakes3.ErrNotImplemented, http.StatusNotImplemented)
+
+	_, err = svc.CopyObject(ctx, &s3.CopyObjectInput{
+		Bucket: aws.String(defaultBucket), Key: aws.String("dst2"), CopySource: aws.String(defaultBucket + "/src"),
+		IfNoneMatch: aws.String("*"),
+	})
+	assertErrorStatus(t, "embedded override CopyObjectConditional", err, gofakes3.ErrNotImplemented, http.StatusNotImplemented)
+
+	if backend.copyCalls != 1 || backend.condCalls != 1 {
+		t.Fatalf("expected 1 CopyObject and 1 CopyObjectConditional call, got %d and %d", backend.copyCalls, backend.condCalls)
+	}
+}
+
+// Version-pinned CopyObject is not implemented and must fail with 501 rather
+// than silently copying the current version.
+func TestCopyObjectVersionPinnedNotImplemented(t *testing.T) {
+	ts := newTestServer(t, withVersioning())
+	defer ts.Close()
+	svc := ts.s3Client()
+	ctx := context.TODO()
+
+	v1, err := svc.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(defaultBucket), Key: aws.String("src"), Body: strings.NewReader("v1"),
+	})
 	ts.OK(err)
 
-	out, err := svc.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(defaultBucket), Key: aws.String("dst"), ChecksumMode: s3types.ChecksumModeEnabled})
-	ts.OK(err)
-	if out.ChecksumCRC32 != nil || out.ChecksumSHA256 != nil {
-		t.Fatalf("got CRC32 %q and SHA256 %q, want neither", aws.ToString(out.ChecksumCRC32), aws.ToString(out.ChecksumSHA256))
+	for _, src := range []string{
+		defaultBucket + "/src?versionId=null",
+		defaultBucket + "/src?versionId=" + aws.ToString(v1.VersionId),
+	} {
+		_, err := svc.CopyObject(ctx, &s3.CopyObjectInput{
+			Bucket: aws.String(defaultBucket), Key: aws.String("dst"), CopySource: aws.String(src),
+		})
+		assertErrorStatus(t, "version-pinned copy "+src, err, gofakes3.ErrNotImplemented, http.StatusNotImplemented)
 	}
-	if got := ts.backendGetString(defaultBucket, "dst", nil); got != "hello" {
-		t.Fatalf("copied the contents %q", got)
+	if exists, _ := ts.backendObjectExists(defaultBucket, "dst"); exists {
+		t.Fatal("version-pinned copy created destination")
 	}
 }

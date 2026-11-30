@@ -443,3 +443,54 @@ func TestObjectTaggingWithoutVersioning(t *testing.T) {
 		t.Fatalf("the tags of the versions are now %s", got)
 	}
 }
+
+// ListObjectVersions must populate next markers on truncated pages and accept
+// "null" as version-id-marker when paginating past a listed null version.
+func TestListObjectVersionsNullMarkerPagination(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+	svc := ts.s3Client()
+	ctx := context.TODO()
+	bucket := aws.String(defaultBucket)
+
+	// Put before enabling versioning creates a null version, then enable
+	// versioning and overwrite to create a numbered version.
+	_, err := svc.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: aws.String("k"), Body: strings.NewReader("v0")})
+	ts.OK(err)
+	_, err = svc.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{
+		Bucket:                  bucket,
+		VersioningConfiguration: &s3types.VersioningConfiguration{Status: s3types.BucketVersioningStatusEnabled},
+	})
+	ts.OK(err)
+	v1, err := svc.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: aws.String("k"), Body: strings.NewReader("v1")})
+	ts.OK(err)
+
+	var got []string
+	var keyMarker, verMarker *string
+	for page := 0; page < 5; page++ {
+		out, err := svc.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+			Bucket:          bucket,
+			MaxKeys:         aws.Int32(1),
+			KeyMarker:       keyMarker,
+			VersionIdMarker: verMarker,
+		})
+		ts.OK(err)
+		for _, v := range out.Versions {
+			got = append(got, aws.ToString(v.VersionId))
+		}
+		if !aws.ToBool(out.IsTruncated) {
+			break
+		}
+		if aws.ToString(out.NextKeyMarker) == "" || aws.ToString(out.NextVersionIdMarker) == "" {
+			t.Fatalf("truncated page %d missing next markers: key=%q ver=%q",
+				page, aws.ToString(out.NextKeyMarker), aws.ToString(out.NextVersionIdMarker))
+		}
+		keyMarker = out.NextKeyMarker
+		verMarker = out.NextVersionIdMarker
+	}
+
+	want := []string{"null", aws.ToString(v1.VersionId)}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("paginated versions = %v, want %v", got, want)
+	}
+}

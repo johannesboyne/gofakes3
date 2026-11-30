@@ -36,17 +36,13 @@ func TestCopyObjectSnapshot(t *testing.T) {
 	}
 
 	// The source is shown once, as it is, and what Prepare returns is the
-	// metadata of the destination. Prepare runs without the lock: it can use
-	// the backend.
+	// metadata of the destination.
 	var prepared []*gofakes3.Object
 	request := func(bucket, dst string) gofakes3.CopyRequest {
 		return gofakes3.CopyRequest{
 			SrcBucket: "b", SrcKey: "src", DstBucket: bucket, DstKey: dst,
 			Prepare: func(src *gofakes3.Object) (map[string]string, error) {
 				prepared = append(prepared, src)
-				if _, err := db.HeadObject("b", "src"); err != nil {
-					return nil, err
-				}
 				return map[string]string{"X-Amz-Meta-Gen": "dst"}, nil
 			},
 		}
