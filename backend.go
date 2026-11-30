@@ -313,6 +313,12 @@ type Backend interface {
 // If you don't implement VersionedBackend, requests to GoFakeS3 that attempt to
 // make use of versions will return ErrNotImplemented if GoFakesS3 is unable to
 // find another way to satisfy the request.
+//
+// A request names the null version of an object, the one written while its
+// bucket was not versioned, with the version ID "null". GetObjectVersion,
+// HeadObjectVersion and DeleteObjectVersion are called with that ID as it is.
+// If the object has no null version, they answer as for any version that does
+// not exist.
 type VersionedBackend interface {
 	// VersioningConfiguration must return a gofakes3.ErrNoSuchBucket error if the bucket
 	// does not exist. See gofakes3.BucketNotFound() for a convenient way to create one.
@@ -400,6 +406,50 @@ type MultipartBackend interface {
 	CompleteMultipartUpload(bucket, object string, id UploadID, input *CompleteMultipartUploadRequest) (versionID VersionID, etag string, err error)
 }
 
+// CopyRequest describes a copy for a SnapshotCopyBackend.
+type CopyRequest struct {
+	SrcBucket string
+	SrcKey    string
+	DstBucket string
+	DstKey    string
+
+	// Prepare is called once with the source: its metadata, hash, size and
+	// version, without its contents. It returns the metadata of the
+	// destination, which then belongs to the backend, or the error that ends
+	// the copy, for instance because the source does not meet the conditions
+	// of the request. Prepare does not call the backend, so it can be called
+	// while the backend holds a lock or a transaction.
+	Prepare func(src *Object) (meta map[string]string, err error)
+
+	// Dest holds the conditions on the destination, or nil. The backend
+	// evaluates them with Dest.Check at the moment it stores the destination.
+	Dest *WriteConditions
+
+	// ChecksumHeader, if not empty, is the metadata key of a checksum such as
+	// "X-Amz-Checksum-Sha256". The backend computes it over the contents it
+	// copies, see NewChecksumHash, and stores it in the metadata of the
+	// destination under that key.
+	ChecksumHeader string
+}
+
+// SnapshotCopyBackend copies an object from one snapshot of its source: the
+// contents, the metadata that Prepare is given and the ETag of the result
+// belong to the same object, whatever is written to the source in the
+// meantime, and the destination is replaced as a whole. The source may be the
+// destination.
+//
+// A Backend that does not implement SnapshotCopyBackend is asked to copy with
+// CopyObject, or CopyObjectConditional, after a HeadObject for the source. It
+// may then find another object at the source than the one whose metadata it
+// was given.
+//
+// The version IDs are those of the version that was read and of the version
+// that was created, as S3 reports them, and empty in a bucket without
+// versioning.
+type SnapshotCopyBackend interface {
+	CopyObjectSnapshot(req CopyRequest) (result CopyObjectResult, srcVersionID, dstVersionID VersionID, err error)
+}
+
 // CopyObject is a helper function useful for quickly implementing CopyObject on
 // a backend that already supports GetObject and PutObject. This isn't very
 // efficient so only use this if performance isn't important.
@@ -435,6 +485,11 @@ func CopyObject(db Backend, srcBucket, srcKey, dstBucket, dstKey string, meta ma
 	}, nil
 }
 
+// MergeMetadata adds the metadata of an existing object to meta, for every key
+// meta does not set.
+//
+// Deprecated: S3 replaces all metadata of an object when it is written. The
+// bundled backends no longer call this.
 func MergeMetadata(db Backend, bucketName string, objectName string, meta map[string]string) error {
 	// get potential existing object to potentially carry metadata over
 	existingObj, err := db.GetObject(bucketName, objectName, nil)
@@ -446,6 +501,7 @@ func MergeMetadata(db Backend, bucketName string, objectName string, meta map[st
 	}
 	// carry over metadata if it exists
 	if existingObj != nil {
+		defer existingObj.Contents.Close()
 		for k, v := range existingObj.Metadata {
 			// new metadata overwrites old but keep the rest
 			// TODO: check how metadata can be deleted?!

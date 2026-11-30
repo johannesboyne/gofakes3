@@ -60,6 +60,23 @@ var (
 	crc32cTable    = crc32.MakeTable(crc32.Castagnoli)
 )
 
+// checksumHeaders are the headers and trailers that carry a checksum of the
+// contents of an object, in lower case.
+var checksumHeaders = []string{
+	"x-amz-checksum-crc32",
+	"x-amz-checksum-crc32c",
+	"x-amz-checksum-crc64nvme",
+	"x-amz-checksum-sha1",
+	"x-amz-checksum-sha256",
+}
+
+// NewChecksumHash returns the hash behind an x-amz-checksum-* header such as
+// "x-amz-checksum-sha256", in any case, or nil if S3 has no such checksum. The
+// value of the header is the sum in base64.
+func NewChecksumHash(header string) hash.Hash {
+	return newChecksumHash(strings.ToLower(header))
+}
+
 func newChecksumHash(trailerName string) hash.Hash {
 	switch trailerName {
 	case "x-amz-checksum-crc32":
@@ -196,6 +213,7 @@ func (r *chunkedReader) readChunkHeader() (int, error) {
 
 // skipTrailers consumes optional trailing headers (e.g.
 // x-amz-checksum-crc32, x-amz-trailer-signature) up to the blank line.
+// Every checksum announced via verifyTrailer must arrive and match.
 func (r *chunkedReader) skipTrailers() error {
 	for {
 		line, err := r.inner.ReadString('\n')
@@ -203,18 +221,22 @@ func (r *chunkedReader) skipTrailers() error {
 			return cerr
 		}
 		if len(line) <= 2 { // "\r\n", "\n" or empty
-			if err == io.EOF {
-				return nil
+			if err != nil && err != io.EOF {
+				return err
 			}
-			return err
+			break
 		}
 		if err != nil {
 			if err == io.EOF {
-				return nil
+				break
 			}
 			return err
 		}
 	}
+	if len(r.checksums) > 0 {
+		return ErrBadDigest
+	}
+	return nil
 }
 
 // checkTrailerLine compares a "name:value" trailer line against the checksum
@@ -224,12 +246,14 @@ func (r *chunkedReader) checkTrailerLine(trailer string) error {
 	if !ok {
 		return nil
 	}
-	h, ok := r.checksums[strings.ToLower(strings.TrimSpace(name))]
+	key := strings.ToLower(strings.TrimSpace(name))
+	h, ok := r.checksums[key]
 	if !ok {
 		return nil
 	}
 	if base64.StdEncoding.EncodeToString(h.Sum(nil)) != strings.TrimSpace(value) {
 		return ErrBadDigest
 	}
+	delete(r.checksums, key)
 	return nil
 }

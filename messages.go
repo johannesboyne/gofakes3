@@ -432,9 +432,31 @@ type ListMultipartUploadPartItem struct {
 
 // CopyObjectResult contains the response from a CopyObject operation.
 type CopyObjectResult struct {
-	XMLName      xml.Name    `xml:"CopyObjectResult"`
-	ETag         string      `xml:"ETag,omitempty"`
-	LastModified ContentTime `xml:"LastModified,omitempty"`
+	XMLName           xml.Name    `xml:"CopyObjectResult"`
+	ETag              string      `xml:"ETag,omitempty"`
+	LastModified      ContentTime `xml:"LastModified,omitempty"`
+	ChecksumCRC32     string      `xml:"ChecksumCRC32,omitempty"`
+	ChecksumCRC32C    string      `xml:"ChecksumCRC32C,omitempty"`
+	ChecksumCRC64NVME string      `xml:"ChecksumCRC64NVME,omitempty"`
+	ChecksumSHA1      string      `xml:"ChecksumSHA1,omitempty"`
+	ChecksumSHA256    string      `xml:"ChecksumSHA256,omitempty"`
+}
+
+// SetChecksum populates the XML checksum field corresponding to header
+// (for example "X-Amz-Checksum-Sha256").
+func (r *CopyObjectResult) SetChecksum(header, value string) {
+	switch strings.ToLower(header) {
+	case "x-amz-checksum-crc32":
+		r.ChecksumCRC32 = value
+	case "x-amz-checksum-crc32c":
+		r.ChecksumCRC32C = value
+	case "x-amz-checksum-crc64nvme":
+		r.ChecksumCRC64NVME = value
+	case "x-amz-checksum-sha1":
+		r.ChecksumSHA1 = value
+	case "x-amz-checksum-sha256":
+		r.ChecksumSHA256 = value
+	}
 }
 
 // MFADeleteStatus is used by VersioningConfiguration.
@@ -490,6 +512,25 @@ const (
 type UploadID string
 
 type VersionID string
+
+// Tagging is the tag set of an object, as sent to PutObjectTagging and
+// returned by GetObjectTagging.
+type Tagging struct {
+	XMLName xml.Name `xml:"Tagging"`
+	Xmlns   string   `xml:"xmlns,attr"`
+	TagSet  TagSet   `xml:"TagSet"`
+}
+
+// TagSet is a struct rather than a slice so that an object without tags is
+// returned with an empty TagSet element, as S3 does.
+type TagSet struct {
+	Tags []Tag `xml:"Tag"`
+}
+
+type Tag struct {
+	Key   string `xml:"Key"`
+	Value string `xml:"Value"`
+}
 
 type VersioningConfiguration struct {
 	XMLName xml.Name `xml:"VersioningConfiguration"`

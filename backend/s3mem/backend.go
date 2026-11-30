@@ -105,6 +105,8 @@ func (db *Backend) ListBucket(name string, prefix *gofakes3.Prefix, page gofakes
 		item := iter.Value().(*bucketObject)
 
 		switch {
+		case item.data == nil:
+			continue
 		case !prefix.Match(item.data.name, &match):
 			continue
 		case item.data.deleteMarker:
@@ -134,7 +136,7 @@ func (db *Backend) ListBucket(name string, prefix *gofakes3.Prefix, page gofakes
 			for iter.Next() {
 				next := iter.Value().(*bucketObject)
 				var nextMatch gofakes3.PrefixMatch
-				if next.data.deleteMarker || !prefix.Match(next.data.name, &nextMatch) {
+				if next.data == nil || next.data.deleteMarker || !prefix.Match(next.data.name, &nextMatch) {
 					continue
 				}
 				if nextMatch.CommonPrefix && nextMatch.MatchedPart == lastMatchedPart {
@@ -212,12 +214,12 @@ func (db *Backend) HeadObject(bucketName, objectName string) (*gofakes3.Object, 
 		return nil, gofakes3.BucketNotFound(bucketName)
 	}
 
-	obj := bucket.object(objectName)
-	if obj == nil || obj.data.deleteMarker {
-		return nil, gofakes3.KeyNotFound(objectName)
+	ver, err := bucket.objectVersion(objectName, "")
+	if err != nil {
+		return nil, err
 	}
 
-	return obj.data.toObject(nil, false)
+	return bucket.toObject(ver, nil, false)
 }
 
 func (db *Backend) GetObject(bucketName, objectName string, rangeRequest *gofakes3.ObjectRangeRequest) (*gofakes3.Object, error) {
@@ -229,27 +231,18 @@ func (db *Backend) GetObject(bucketName, objectName string, rangeRequest *gofake
 		return nil, gofakes3.BucketNotFound(bucketName)
 	}
 
-	obj := bucket.object(objectName)
-	if obj == nil || obj.data.deleteMarker {
-		// FIXME: If the current version of the object is a delete marker,
-		// Amazon S3 behaves as if the object was deleted and includes
-		// x-amz-delete-marker: true in the response.
-		//
-		// The solution may be to return an object but no error if the object is
-		// a delete marker, and let the main GoFakeS3 class decide what to do.
-		return nil, gofakes3.KeyNotFound(objectName)
-	}
-
-	result, err := obj.data.toObject(rangeRequest, true)
+	// FIXME: If the current version of the object is a delete marker,
+	// Amazon S3 behaves as if the object was deleted and includes
+	// x-amz-delete-marker: true in the response.
+	//
+	// The solution may be to return an object but no error if the object is
+	// a delete marker, and let the main GoFakeS3 class decide what to do.
+	ver, err := bucket.objectVersion(objectName, "")
 	if err != nil {
 		return nil, err
 	}
 
-	if bucket.versioning != gofakes3.VersioningEnabled {
-		result.VersionID = ""
-	}
-
-	return result, nil
+	return bucket.toObject(ver, rangeRequest, true)
 }
 
 func (db *Backend) PutObject(
@@ -264,11 +257,6 @@ func (db *Backend) PutObject(
 	// the write lock open unnecessarily, and could be blocked for an unreasonably
 	// long time by a connection timing out:
 	bts, err := gofakes3.ReadAll(input, size)
-	if err != nil {
-		return result, err
-	}
-
-	err = gofakes3.MergeMetadata(db, bucketName, objectName, meta)
 	if err != nil {
 		return result, err
 	}
@@ -450,7 +438,7 @@ func (db *Backend) GetObjectVersion(
 		return nil, err
 	}
 
-	return ver.toObject(rangeRequest, true)
+	return bucket.toObject(ver, rangeRequest, true)
 }
 
 func (db *Backend) HeadObjectVersion(bucketName, objectName string, versionID gofakes3.VersionID) (*gofakes3.Object, error) {
@@ -471,7 +459,7 @@ func (db *Backend) HeadObjectVersion(bucketName, objectName string, versionID go
 		return nil, err
 	}
 
-	return ver.toObject(nil, false)
+	return bucket.toObject(ver, nil, false)
 }
 
 func (db *Backend) DeleteObjectVersion(bucketName, objectName string, versionID gofakes3.VersionID) (result gofakes3.ObjectDeleteResult, rerr error) {
@@ -522,6 +510,9 @@ func (db *Backend) ListBucketVersions(
 	var truncated = false
 	var first = true
 	var cnt int64 = 0
+	var lastKey string
+	var lastVersionID gofakes3.VersionID
+	var lastCommonPrefix string
 
 	// FIXME: The S3 docs have this to say on the topic of result ordering:
 	//   "The following request returns objects in the order they were stored,
@@ -542,14 +533,43 @@ func (db *Backend) ListBucketVersions(
 		}
 
 		if match.CommonPrefix {
+			if match.MatchedPart == lastCommonPrefix {
+				continue
+			}
 			result.AddPrefix(match.MatchedPart)
+			lastCommonPrefix = match.MatchedPart
+			lastKey = object.name
+			lastVersionID = ""
+			cnt++
+			if page.MaxKeys > 0 && cnt >= page.MaxKeys {
+				for iter.Next() {
+					nextObj := iter.Value().(*bucketObject)
+					var nextMatch gofakes3.PrefixMatch
+					if !prefix.Match(nextObj.name, &nextMatch) {
+						continue
+					}
+					if nextMatch.CommonPrefix && nextMatch.MatchedPart == lastCommonPrefix {
+						lastKey = nextObj.name
+						continue
+					}
+					truncated = true
+					break
+				}
+				goto done
+			}
 			continue
 		}
 
 		versions := iter.Value().(*bucketObject).Iterator()
 		if first {
-			if page.VersionIDMarker != "" {
-				if !versions.Seek(page.VersionIDMarker) {
+			if page.VersionIDMarker != "" && object.name == page.KeyMarker {
+				seekID := page.VersionIDMarker
+				if seekID == nullVersionID {
+					if nv := object.nullVersion(); nv != nil {
+						seekID = nv.versionID
+					}
+				}
+				if !versions.Seek(seekID) {
 					// FIXME: log
 					return result, gofakes3.ErrInternal
 				}
@@ -566,7 +586,7 @@ func (db *Backend) ListBucketVersions(
 					IsLatest:     version == object.data,
 					LastModified: gofakes3.NewContentTime(version.lastModified),
 				}
-				if bucket.versioning != gofakes3.VersioningNone { // S300005
+				if bucket.versioning != gofakes3.VersioningNone && !version.nullVersion { // S300005
 					marker.VersionID = version.versionID
 				}
 				result.Versions = append(result.Versions, marker)
@@ -579,10 +599,16 @@ func (db *Backend) ListBucketVersions(
 					Size:         int64(len(version.body)),
 					ETag:         gofakes3.FormatETag(version.hash),
 				}
-				if bucket.versioning != gofakes3.VersioningNone { // S300005
+				if bucket.versioning != gofakes3.VersioningNone && !version.nullVersion { // S300005
 					resultVer.VersionID = version.versionID
 				}
 				result.Versions = append(result.Versions, resultVer)
+			}
+
+			lastKey = version.name
+			lastVersionID = bucket.resolvedVersionID(version)
+			if lastVersionID == "" {
+				lastVersionID = nullVersionID
 			}
 
 			cnt++
@@ -595,6 +621,10 @@ func (db *Backend) ListBucketVersions(
 
 done:
 	result.IsTruncated = truncated || iter.Next()
+	if result.IsTruncated {
+		result.NextKeyMarker = lastKey
+		result.NextVersionIDMarker = lastVersionID
+	}
 
 	return result, nil
 }
@@ -603,13 +633,25 @@ done:
 // This method assumes the bucket lock is already held.
 func (db *Backend) getConditionalObjectInfo(bucket *bucket, objectName string) (*gofakes3.ConditionalObjectInfo, error) {
 	existing := bucket.object(objectName)
-	if existing == nil || existing.data.deleteMarker {
+	if existing == nil || existing.data == nil || existing.data.deleteMarker {
 		return &gofakes3.ConditionalObjectInfo{Exists: false}, nil
 	}
 	return &gofakes3.ConditionalObjectInfo{
 		Exists: true,
 		Hash:   existing.data.hash,
 	}, nil
+}
+
+// toObject returns a version of an object of the bucket as the object that a
+// request for it is answered with. Its version ID is the one S3 reports: the
+// ID that a null version has internally is never shown.
+func (b *bucket) toObject(ver *bucketData, rangeRequest *gofakes3.ObjectRangeRequest, withBody bool) (*gofakes3.Object, error) {
+	obj, err := ver.toObject(rangeRequest, withBody)
+	if err != nil {
+		return nil, err
+	}
+	obj.VersionID = b.resolvedVersionID(ver)
+	return obj, nil
 }
 
 // nextVersion assumes the backend's lock is acquired

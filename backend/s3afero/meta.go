@@ -1,6 +1,7 @@
 package s3afero
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"hash/fnv"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/spf13/afero"
 )
@@ -61,6 +63,17 @@ func (ms *metaStore) metaPath(bucket string, object string) metaPath {
 	h.Write([]byte(object))
 	object = strings.Replace(object, "/", "_", -1)
 	object = strings.Replace(object, "\\", "_", -1)
+	// Keep the filename within the 255-byte NAME_MAX limit on POSIX file
+	// systems (222 + "-" + 32-char hex hash = 255) while preserving legacy
+	// filenames for all keys up to 222 bytes and hashing the full key above.
+	const maxPrefixLen = 222
+	if len(object) > maxPrefixLen {
+		n := maxPrefixLen
+		for n > 0 && !utf8.RuneStart(object[n]) {
+			n--
+		}
+		object = object[:n]
+	}
 
 	return metaPath{bucket, object + "-" + hex.EncodeToString(h.Sum(nil))}
 }
@@ -102,16 +115,37 @@ func (ms *metaStore) loadMeta(bucket string, object string, size int64, mtime ti
 	return &meta, nil
 }
 
-func (ms *metaStore) saveMeta(path metaPath, meta *Metadata) error {
+// stageMeta marshals and writes metadata to a temporary file next to its final
+// location, ready to be renamed into place.
+func (ms *metaStore) stageMeta(path metaPath, meta *Metadata) (tmpName, fullPath string, err error) {
 	bts, err := json.Marshal(meta)
+	if err != nil {
+		return "", "", err
+	}
+
+	fullPath = path.FilePath()
+	dir := filepath.Dir(fullPath)
+	if err := ms.fs.MkdirAll(dir, 0777); err != nil {
+		return "", "", err
+	}
+
+	perm, existed := existingPerm(ms.fs, fullPath)
+	tmpName, err = writeTemp(ms.fs, dir, metaTempPattern, perm, existed, bytes.NewReader(bts))
+	if err != nil {
+		return "", "", err
+	}
+	return tmpName, fullPath, nil
+}
+
+// saveMeta stores the metadata of an object. It writes a new file next to the
+// stored metadata and renames it over that, so a write that fails or stops
+// halfway leaves the previous metadata as it was.
+func (ms *metaStore) saveMeta(path metaPath, meta *Metadata) error {
+	tmpName, fullPath, err := ms.stageMeta(path, meta)
 	if err != nil {
 		return err
 	}
-	if err := ms.fs.MkdirAll(filepath.Dir(path.FilePath()), 0777); err != nil {
-		return err
-	}
-
-	return afero.WriteFile(ms.fs, path.FilePath(), bts, 0666)
+	return publish(ms.fs, tmpName, fullPath)
 }
 
 func (ms *metaStore) deleteMeta(path metaPath) error {

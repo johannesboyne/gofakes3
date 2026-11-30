@@ -344,7 +344,12 @@ func (db *Backend) BucketExists(name string) (exists bool, err error) {
 }
 
 func (db *Backend) HeadObject(bucketName, objectName string) (*gofakes3.Object, error) {
-	obj, err := db.GetObject(bucketName, objectName, nil)
+	t, err := db.object(bucketName, objectName, false)
+	if err != nil {
+		return nil, err
+	}
+
+	obj, err := t.Object(objectName, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -353,26 +358,7 @@ func (db *Backend) HeadObject(bucketName, objectName string) (*gofakes3.Object, 
 }
 
 func (db *Backend) GetObject(bucketName, objectName string, rangeRequest *gofakes3.ObjectRangeRequest) (*gofakes3.Object, error) {
-	var t boltObject
-
-	err := db.bolt.View(func(tx *bolt.Tx) error {
-		b := tx.Bucket([]byte(bucketName))
-		if b == nil {
-			return gofakes3.BucketNotFound(bucketName)
-		}
-
-		v := b.Get([]byte(objectName))
-		if v == nil {
-			return gofakes3.KeyNotFound(objectName)
-		}
-
-		if err := bson.Unmarshal(v, &t); err != nil {
-			return fmt.Errorf("gofakes3: could not unmarshal object at %q/%q: %v", bucketName, objectName, err)
-		}
-
-		return nil
-	})
-
+	t, err := db.object(bucketName, objectName, true)
 	if err != nil {
 		return nil, err
 	}
@@ -380,6 +366,55 @@ func (db *Backend) GetObject(bucketName, objectName string, rangeRequest *gofake
 	// FIXME: objectName here is a bit of a hack; this can be cleaned up when we have a
 	// database migration script.
 	return t.Object(objectName, rangeRequest)
+}
+
+// object reads an object for use after the transaction. Bolt returns bytes of
+// the memory it maps the database file to, which are valid until the
+// transaction ends, and bson decodes a byte slice without copying it. The
+// hash and the contents are therefore copied; withContents is false if the
+// caller has no use for the contents.
+func (db *Backend) object(bucketName, objectName string, withContents bool) (*boltObject, error) {
+	var t *boltObject
+
+	err := db.bolt.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte(bucketName))
+		if b == nil {
+			return gofakes3.BucketNotFound(bucketName)
+		}
+
+		var err error
+		t, err = loadObject(b, bucketName, objectName)
+		if err != nil {
+			return err
+		}
+
+		t.Hash = bytes.Clone(t.Hash)
+		if withContents {
+			t.Contents = bytes.Clone(t.Contents)
+		} else {
+			t.Contents = nil
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+// loadObject reads an object within a transaction. Its hash and its contents
+// are valid until the transaction ends.
+func loadObject(b *bolt.Bucket, bucketName, objectName string) (*boltObject, error) {
+	v := b.Get([]byte(objectName))
+	if v == nil {
+		return nil, gofakes3.KeyNotFound(objectName)
+	}
+
+	var t boltObject
+	if err := bson.Unmarshal(v, &t); err != nil {
+		return nil, fmt.Errorf("gofakes3: could not unmarshal object at %q/%q: %v", bucketName, objectName, err)
+	}
+	return &t, nil
 }
 
 func (db *Backend) PutObject(
@@ -391,11 +426,6 @@ func (db *Backend) PutObject(
 ) (result gofakes3.PutObjectResult, err error) {
 
 	bts, err := gofakes3.ReadAll(input, size)
-	if err != nil {
-		return result, err
-	}
-
-	err = gofakes3.MergeMetadata(db, bucketName, objectName, meta)
 	if err != nil {
 		return result, err
 	}

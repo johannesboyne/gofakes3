@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -23,9 +24,7 @@ func (g *GoFakeS3) routeBase(w http.ResponseWriter, r *http.Request) {
 		path   = strings.TrimPrefix(r.URL.Path, "/")
 		parts  = strings.SplitN(path, "/", 2)
 		bucket = parts[0]
-		query  = r.URL.Query()
 		object = ""
-		err    error
 	)
 
 	hdr := w.Header()
@@ -34,6 +33,15 @@ func (g *GoFakeS3) routeBase(w http.ResponseWriter, r *http.Request) {
 	hdr.Set("x-amz-id-2", base64.StdEncoding.EncodeToString([]byte(id+id+id+id))) // x-amz-id-2 is 48 bytes of random stuff
 	hdr.Set("x-amz-request-id", id)
 	hdr.Set("Server", "AmazonS3")
+
+	// url.URL.Query drops the parameters it cannot parse. A request such as
+	// '?tagging=%ZZ' would then lose its subresource and be routed to the
+	// object itself, where a PUT overwrites it and a DELETE removes it.
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		g.httpError(w, r, ErrorInvalidArgument("query", r.URL.RawQuery, err.Error()))
+		return
+	}
 
 	if len(parts) == 2 {
 		object = parts[1]
@@ -51,8 +59,11 @@ func (g *GoFakeS3) routeBase(w http.ResponseWriter, r *http.Request) {
 	} else if _, ok := query["versions"]; ok {
 		err = g.routeVersions(bucket, w, r)
 
-	} else if versionID := versionFromQuery(query["versionId"]); versionID != "" {
-		err = g.routeVersion(bucket, object, VersionID(versionID), w, r)
+	} else if _, ok := query["tagging"]; ok {
+		err = g.routeTagging(bucket, object, versionFromQuery(query), w, r)
+
+	} else if versionID := versionFromQuery(query); versionID != "" {
+		err = g.routeVersion(bucket, object, versionID, w, r)
 
 	} else if _, ok := query["acl"]; ok {
 		// ACLs are not enforced; accept the request as a no-op
@@ -175,6 +186,26 @@ func (g *GoFakeS3) routeVersion(bucket, object string, versionID VersionID, w ht
 	}
 }
 
+// routeTagging operates on routes that contain '?tagging' in the query string.
+// The versionID is empty if the request did not name a version, and "null" if
+// it named the null version.
+func (g *GoFakeS3) routeTagging(bucket, object string, versionID VersionID, w http.ResponseWriter, r *http.Request) error {
+	if object == "" {
+		return g.routeBucketTagging(bucket, w, r)
+	}
+
+	switch r.Method {
+	case "GET":
+		return g.getObjectTagging(bucket, object, versionID, w, r)
+	case "PUT":
+		return g.putObjectTagging(bucket, object, versionID, w, r)
+	case "DELETE":
+		return g.deleteObjectTagging(bucket, object, versionID, w, r)
+	default:
+		return ErrMethodNotAllowed
+	}
+}
+
 // routeMultipartUpload operates on routes that contain '?uploadId=<id>' in the
 // query string.
 func (g *GoFakeS3) routeMultipartUpload(bucket, object string, uploadID UploadID, w http.ResponseWriter, r *http.Request) error {
@@ -192,14 +223,10 @@ func (g *GoFakeS3) routeMultipartUpload(bucket, object string, uploadID UploadID
 	}
 }
 
-func versionFromQuery(qv []string) string {
-	// The versionId subresource may be the string 'null'; this has been
-	// observed coming in via Boto. The S3 documentation for the "DELETE
-	// object" endpoint describes a 'null' version explicitly, but we don't
-	// want backend implementers to have to special-case this string, so
-	// let's hide it in here:
-	if len(qv) > 0 && qv[0] != "" && qv[0] != "null" {
-		return qv[0]
-	}
-	return ""
+// versionFromQuery returns the version that a request names with 'versionId',
+// or nothing if it names none. The ID "null" is passed on as it is: it names
+// the null version of an object, which is not the current version unless the
+// bucket was never versioned.
+func versionFromQuery(query url.Values) VersionID {
+	return VersionID(query.Get("versionId"))
 }

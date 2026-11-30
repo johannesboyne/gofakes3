@@ -47,12 +47,19 @@ func ParseWriteConditions(h http.Header) (*WriteConditions, error) {
 
 // NeedsETag reports whether validation requires hashing an existing object.
 func (c *WriteConditions) NeedsETag() bool {
+	if c == nil {
+		return false
+	}
 	return len(c.match) > 0 && c.match[0] != "*" || len(c.none) > 0 && c.none[0] != "*"
 }
 
 // Check validates the conditions against the destination. etag is the quoted
-// strong ETag when NeedsETag is true and the destination exists.
+// strong ETag when NeedsETag is true and the destination exists. A nil
+// WriteConditions holds for every destination.
 func (c *WriteConditions) Check(exists bool, etag string) error {
+	if c == nil {
+		return nil
+	}
 	if len(c.match) > 0 {
 		if !exists {
 			return ErrNoSuchKey

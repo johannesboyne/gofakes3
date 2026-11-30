@@ -430,11 +430,6 @@ func (db *MultiBucketBackend) PutObject(
 	conditions *gofakes3.PutConditions,
 ) (result gofakes3.PutObjectResult, err error) {
 
-	err = gofakes3.MergeMetadata(db, bucketName, objectName, meta)
-	if err != nil {
-		return result, err
-	}
-
 	db.lock.Lock()
 	defer db.lock.Unlock()
 
@@ -466,35 +461,19 @@ func (db *MultiBucketBackend) PutObject(
 		}
 	}
 
-	f, err := db.bucketFs.Create(objectFilePath)
-	if err != nil {
-		return result, err
-	}
-
-	var closed bool
-	defer func() {
-		// Unfortunately, afero's MemMapFs updates the mtime if you double-close, which
-		// highlights that other afero.Fs implementations may have side effects here::
-		if !closed {
-			f.Close()
-		}
-	}()
-
+	// The contents and metadata are both staged in temporary files and then
+	// published together so a reader never sees torn writes and a metadata
+	// failure never leaves new bytes paired with old metadata.
 	hasher := md5.New()
-	w := io.MultiWriter(f, hasher)
-	if _, err := io.Copy(w, input); err != nil {
-		return result, err
-	}
-
-	// We have to close here before we stat the file as some filesystems don't update the
-	// mtime until after close:
-	if err := f.Close(); err != nil {
-		return result, err
-	}
-	closed = true
-
-	stat, err := db.bucketFs.Stat(objectFilePath)
+	perm, existed := existingPerm(db.bucketFs, objectFilePath)
+	tmpName, err := writeTemp(db.bucketFs, objectDir, objectTempPattern, perm, existed, input, hasher)
 	if err != nil {
+		return result, err
+	}
+
+	stat, err := db.bucketFs.Stat(tmpName)
+	if err != nil {
+		db.bucketFs.Remove(tmpName)
 		return result, err
 	}
 
@@ -505,7 +484,12 @@ func (db *MultiBucketBackend) PutObject(
 		Size:    stat.Size(),
 		ModTime: stat.ModTime(),
 	}
-	if err := db.metaStore.saveMeta(db.metaStore.metaPath(bucketName, objectName), storedMeta); err != nil {
+	tmpMeta, dstMeta, err := db.metaStore.stageMeta(db.metaStore.metaPath(bucketName, objectName), storedMeta)
+	if err != nil {
+		db.bucketFs.Remove(tmpName)
+		return result, err
+	}
+	if err := publishPair(db.bucketFs, tmpName, objectFilePath, db.metaStore.fs, tmpMeta, dstMeta); err != nil {
 		return result, err
 	}
 
