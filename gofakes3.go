@@ -1,6 +1,7 @@
 package gofakes3
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/xml"
@@ -655,6 +656,11 @@ func (g *GoFakeS3) createObjectBrowserUpload(bucket string, w http.ResponseWrite
 	if err != nil {
 		return err
 	}
+	// The metadata size limit does not cover the tags, so their own limits
+	// have to hold here as well.
+	if err := validateTaggingHeader(meta); err != nil {
+		return err
+	}
 
 	if len(key) > KeySizeLimit {
 		return ResourceError(ErrKeyTooLong, key)
@@ -781,6 +787,22 @@ func (g *GoFakeS3) copyObject(bucket, object string, meta map[string]string, w h
 		return ResourceError(ErrKeyTooLong, object)
 	}
 
+	// COPY (the default) keeps the tags or the metadata of the source,
+	// REPLACE takes them from the request.
+	replaceTags, err := copyDirective(r.Header, "X-Amz-Tagging-Directive", "Unknown tagging directive")
+	if err != nil {
+		return err
+	}
+	replaceMeta, err := copyDirective(r.Header, "X-Amz-Metadata-Directive", "Unknown metadata directive")
+	if err != nil {
+		return err
+	}
+	if replaceTags {
+		if err := validateTaggingHeader(meta); err != nil {
+			return err
+		}
+	}
+
 	// XXX No support for versionId subresource
 	parts := strings.SplitN(strings.TrimPrefix(source, "/"), "/", 2)
 	sourceDecoded := false
@@ -808,50 +830,78 @@ func (g *GoFakeS3) copyObject(bucket, object string, meta map[string]string, w h
 			return err
 		}
 	}
-	srcObj, err := g.storage.HeadObject(srcBucket, srcKey)
+
+	// Read the source once. Its contents, metadata, tags and ETag have to come
+	// from the same object, and a second read may find another one there. All
+	// that is taken from the source before the destination is written: the
+	// source may be the destination, which a backend may truncate first.
+	srcObj, err := g.storage.GetObject(srcBucket, srcKey, nil)
 	if err != nil {
 		return err
 	}
-
-	if srcObj.Contents != nil {
-		defer srcObj.Contents.Close()
+	if srcObj == nil {
+		g.log.Print(LogErr, "unexpected nil object for key", srcBucket, srcKey)
+		return ErrInternal
 	}
-	if err := checkCopySource(r.Header, srcObj); err != nil {
-		return err
-	}
-
-	// XXX No support for delete marker
 	// "If the current version of the object is a delete marker, Amazon S3
 	// behaves as if the object was deleted."
+	if srcObj.IsDeleteMarker {
+		srcObj.Contents.Close()
+		return KeyNotFound(srcKey)
+	}
+	if err := checkCopySource(r.Header, srcObj); err != nil {
+		srcObj.Contents.Close()
+		return err
+	}
+	body, err := ReadAll(srcObj.Contents, srcObj.Size)
+	srcObj.Contents.Close()
+	if err != nil {
+		return err
+	}
+	etag := FormatETag(srcObj.Hash)
 
-	// x-amz-tagging-directive COPY (the default) keeps the tags of the source,
-	// REPLACE takes the tags from x-amz-tagging.
-	replaceTags := strings.EqualFold(r.Header.Get("X-Amz-Tagging-Directive"), "REPLACE")
-	if replaceTags {
-		if err := validateTaggingHeader(meta); err != nil {
-			return err
+	// The headers that describe the copy are not metadata of the destination.
+	for k := range meta {
+		if isCopyHeader(k) {
+			delete(meta, k)
+		}
+	}
+
+	// The tags are set in either case, if only to an empty value: a backend
+	// that merges the previous metadata into a PUT would otherwise keep the
+	// tags of the object that the copy replaces.
+	if !replaceTags {
+		meta[taggingMetaKey] = taggingValue(srcObj.Metadata)
+	} else if _, ok := meta[taggingMetaKey]; !ok {
+		meta[taggingMetaKey] = ""
+	}
+
+	if !replaceMeta {
+		// merge metadata, ACL is not preserved
+		for k, v := range srcObj.Metadata {
+			if _, found := meta[k]; !found && k != "X-Amz-Acl" && !strings.EqualFold(k, taggingMetaKey) && !isCopyHeader(k) {
+				meta[k] = v
+			}
 		}
 	} else {
-		delete(meta, taggingMetaKey)
-	}
-
-	// merge metadata, ACL is not preserved
-	for k, v := range srcObj.Metadata {
-		if _, found := meta[k]; !found && k != "X-Amz-Acl" && !(replaceTags && k == taggingMetaKey) {
-			meta[k] = v
+		// Preserve stored object checksums when replacing metadata, as S3 does.
+		for k, v := range srcObj.Metadata {
+			if _, found := meta[k]; !found && strings.HasPrefix(k, "X-Amz-Checksum-") {
+				meta[k] = v
+			}
 		}
 	}
 
-	var result CopyObjectResult
+	var result PutObjectResult
 	if b, ok := g.storage.(ConditionalWriteBackend); dest != nil && ok {
-		result, err = b.CopyObjectConditional(srcBucket, srcKey, bucket, object, meta, dest)
+		result, err = b.PutObjectConditional(bucket, object, meta, bytes.NewReader(body), srcObj.Size, dest)
 	} else {
 		if dest != nil {
 			if err := g.checkDestination(bucket, object, dest); err != nil {
 				return err
 			}
 		}
-		result, err = g.storage.CopyObject(srcBucket, srcKey, bucket, object, meta)
+		result, err = g.storage.PutObject(bucket, object, meta, bytes.NewReader(body), srcObj.Size, dest.putConditions())
 	}
 	if err != nil {
 		return err
@@ -860,11 +910,36 @@ func (g *GoFakeS3) copyObject(bucket, object string, meta map[string]string, w h
 	if srcObj.VersionID != "" {
 		w.Header().Set("x-amz-copy-source-version-id", string(srcObj.VersionID))
 	}
-	if srcObj.VersionID != "" {
-		w.Header().Set("x-amz-version-id", string(srcObj.VersionID))
+	if result.VersionID != "" {
+		w.Header().Set("x-amz-version-id", string(result.VersionID))
 	}
 
-	return g.xmlEncoder(w).Encode(result)
+	return g.xmlEncoder(w).Encode(CopyObjectResult{
+		ETag:         etag,
+		LastModified: NewContentTime(g.timeSource.Now()),
+	})
+}
+
+// copyDirective reads x-amz-tagging-directive or x-amz-metadata-directive from
+// a CopyObject request and reports whether it is REPLACE. COPY is the default.
+func copyDirective(h http.Header, name, unknown string) (replace bool, err error) {
+	value := h.Get(name)
+	switch {
+	case value == "" || strings.EqualFold(value, "COPY"):
+		return false, nil
+	case strings.EqualFold(value, "REPLACE"):
+		return true, nil
+	default:
+		return false, ErrorInvalidArgument(strings.ToLower(name), value, unknown)
+	}
+}
+
+// isCopyHeader reports whether a metadata key is one of the CopyObject request
+// headers that name the source, its preconditions or the directives.
+func isCopyHeader(key string) bool {
+	return strings.HasPrefix(key, "X-Amz-Copy-Source") ||
+		key == "X-Amz-Tagging-Directive" ||
+		key == "X-Amz-Metadata-Directive"
 }
 
 func (g *GoFakeS3) deleteObject(bucket, object string, w http.ResponseWriter, r *http.Request) error {
@@ -1259,9 +1334,15 @@ func formatHeaderTime(t time.Time) string {
 	return tc.Format("Mon, 02 Jan 2006 15:04:05") + " GMT"
 }
 
+// metadataSize returns the size of the metadata that counts towards the
+// metadata size limit. Tags have limits of their own, see validateTags, and a
+// full tag set alone is larger than the default limit.
 func metadataSize(meta map[string]string) int {
 	total := 0
 	for k, v := range meta {
+		if strings.EqualFold(k, taggingMetaKey) {
+			continue
+		}
 		total += len(k) + len(v)
 	}
 	return total
@@ -1272,7 +1353,7 @@ func metadataSize(meta map[string]string) int {
 // Metadata keys from the header names.
 func writeMetadataHeaders(h http.Header, meta map[string]string) {
 	for mk, mv := range meta {
-		if mk == taggingMetaKey {
+		if strings.EqualFold(mk, taggingMetaKey) {
 			// S3 returns only the number of tags; GetObjectTagging returns the tags.
 			if tags, _ := decodeTags(mv); len(tags) > 0 {
 				h.Set("x-amz-tagging-count", strconv.Itoa(len(tags)))

@@ -119,6 +119,11 @@ type bucketData struct {
 	body         []byte
 	hash         []byte
 	metadata     map[string]string
+
+	// nullVersion is true if the item was written while versioning was not
+	// enabled for the bucket. S3 calls that version "null"; versionID still
+	// holds a generated ID, which keeps the keys of the version list unique.
+	nullVersion bool
 }
 
 func (bi *bucketData) toObject(rangeRequest *gofakes3.ObjectRangeRequest, withBody bool) (obj *gofakes3.Object, err error) {
@@ -206,6 +211,7 @@ func (b *bucket) objectVersion(objectName string, versionID gofakes3.VersionID) 
 func (b *bucket) put(name string, item *bucketData) {
 	// Always generate a version for convenience; we can just mask it on return.
 	item.versionID = b.versionGen()
+	item.nullVersion = b.versioning != gofakes3.VersioningEnabled
 
 	object := b.object(name)
 	if object == nil {

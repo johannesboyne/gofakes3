@@ -561,7 +561,7 @@ func (db *Backend) ListBucketVersions(
 					IsLatest:     version == object.data,
 					LastModified: gofakes3.NewContentTime(version.lastModified),
 				}
-				if bucket.versioning != gofakes3.VersioningNone { // S300005
+				if bucket.versioning != gofakes3.VersioningNone && !version.nullVersion { // S300005
 					marker.VersionID = version.versionID
 				}
 				result.Versions = append(result.Versions, marker)
@@ -574,7 +574,7 @@ func (db *Backend) ListBucketVersions(
 					Size:         int64(len(version.body)),
 					ETag:         gofakes3.FormatETag(version.hash),
 				}
-				if bucket.versioning != gofakes3.VersioningNone { // S300005
+				if bucket.versioning != gofakes3.VersioningNone && !version.nullVersion { // S300005
 					resultVer.VersionID = version.versionID
 				}
 				result.Versions = append(result.Versions, resultVer)

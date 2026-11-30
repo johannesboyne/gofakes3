@@ -100,6 +100,10 @@ const (
 	// A conflicting conditional operation is currently in progress against this resource
 	ErrConditionalRequestConflict ErrorCode = "ConditionalRequestConflict"
 
+	// The resource kept changing while the request was applied to it; the
+	// client may try again.
+	ErrOperationAborted ErrorCode = "OperationAborted"
+
 	ErrRequestTimeTooSkewed ErrorCode = "RequestTimeTooSkewed"
 	ErrTooManyBuckets       ErrorCode = "TooManyBuckets"
 	ErrNotImplemented       ErrorCode = "NotImplemented"
@@ -242,6 +246,8 @@ func (e ErrorCode) Message() string {
 		return "At least one of the preconditions you specified did not hold"
 	case ErrConditionalRequestConflict:
 		return "A conflicting conditional operation is currently in progress against this resource"
+	case ErrOperationAborted:
+		return "A conflicting conditional operation is currently in progress against this resource. Please try again."
 	case ErrNoSuchTagSet:
 		return "The TagSet does not exist"
 	default:
@@ -255,11 +261,15 @@ func (e ErrorCode) Status() int {
 		ErrBucketNotEmpty:
 		return http.StatusConflict
 
-	case ErrConditionalRequestConflict:
+	case ErrConditionalRequestConflict,
+		ErrOperationAborted:
 		return http.StatusConflict
 
 	case ErrPreconditionFailed:
 		return http.StatusPreconditionFailed
+
+	case ErrMethodNotAllowed:
+		return http.StatusMethodNotAllowed
 
 	case ErrBadDigest,
 		ErrIllegalVersioningConfiguration,
@@ -276,7 +286,6 @@ func (e ErrorCode) Status() int {
 		ErrInvalidURI,
 		ErrKeyTooLong,
 		ErrMetadataTooLarge,
-		ErrMethodNotAllowed,
 		ErrMalformedPOSTRequest,
 		ErrMalformedXML,
 		ErrTooManyBuckets:
