@@ -71,8 +71,8 @@ func (p Prefix) FilePrefix() (path, remaining string, ok bool) {
 // It is a best-effort attempt to implement the prefix/delimiter matching found
 // in S3.
 //
-// To check whether the key belongs in Contents or CommonPrefixes, compare the
-// result to key.
+// To check whether the key belongs in Contents or CommonPrefixes, check
+// match.CommonPrefix.
 func (p Prefix) Match(key string, match *PrefixMatch) (ok bool) {
 	if !p.HasPrefix && !p.HasDelimiter {
 		// If there is no prefix in the search, the match is the prefix:
@@ -142,8 +142,11 @@ func (p Prefix) Match(key string, match *PrefixMatch) (ok bool) {
 		out += p.Delimiter
 	}
 
+	// The key rolls up into the common prefix whenever a delimiter follows
+	// the prefix, even if nothing comes after it (as in "foo/"). out is then
+	// the key itself, so comparing the two is not enough.
 	if match != nil {
-		*match = PrefixMatch{Key: key, CommonPrefix: out != key, MatchedPart: out}
+		*match = PrefixMatch{Key: key, CommonPrefix: appendDelim || out != key, MatchedPart: out}
 	}
 	return true
 }
