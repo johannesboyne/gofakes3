@@ -23,6 +23,13 @@ func TestPrefixMatch(t *testing.T) {
 		{key: "foo/bar", p: s("foo/ba/"), d: s("/"), out: nil},
 		{key: "foo/bar", p: s("/"), d: s("/"), out: s("foo/"), common: true},
 
+		// A key that ends with the delimiter rolls up into the common prefix,
+		// which is then the key itself:
+		{key: "foo/", d: s("/"), out: s("foo/"), common: true},
+		{key: "foo/", p: s("fo"), d: s("/"), out: s("foo/"), common: true},
+		{key: "foo/bar/", p: s("foo/"), d: s("/"), out: s("foo/bar/"), common: true},
+		{key: "foo/", p: s("foo/"), d: s("/"), out: s("foo/")},
+
 		// Without a delimiter, it's just a boring ol' prefix match:
 		{key: "foo/bar", p: s("foo/b"), out: s("foo/b")},
 		{key: "foo/bar", p: s("foo/"), out: s("foo/")},
