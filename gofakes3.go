@@ -235,7 +235,12 @@ func (g *GoFakeS3) listBucket(bucketName string, w http.ResponseWriter, r *http.
 
 	g.log.Print(LogInfo, "bucketName:", bucketName, "prefix:", prefix, "page:", fmt.Sprintf("%+v", page))
 
-	objects, err := g.storage.ListBucket(bucketName, &prefix, page)
+	// S3 answers max-keys=0 with no keys and IsTruncated false. A backend reads
+	// a MaxKeys of 0 as no limit, so it is not asked.
+	objects := NewObjectList()
+	if page.MaxKeys > 0 {
+		objects, err = g.storage.ListBucket(bucketName, &prefix, page)
+	}
 	if err != nil {
 		if err == ErrInternalPageNotImplemented && !g.failOnUnimplementedPage {
 			// We have observed (though not yet confirmed) that simple clients
