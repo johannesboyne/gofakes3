@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/base64"
 	"encoding/xml"
 	"errors"
@@ -1398,6 +1399,36 @@ func TestListBucketPages(t *testing.T) {
 			// how CommonPrefixes interacts with paging; CommonPrefixes should be
 			// checked once we've established how S3 actually behaves.
 		})
+	}
+}
+
+// S3 answers max-keys=0 with an empty, untruncated listing, whatever the bucket holds.
+func TestListBucketMaxKeysZero(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+	ts.backendPutString(defaultBucket, "mydocuments/sample.txt", nil, "body")
+	ts.backendPutString(defaultBucket, "yourdocuments/sample.txt", nil, "body")
+	svc := ts.s3Client()
+
+	v1, err := svc.ListObjects(context.TODO(), &s3.ListObjectsInput{
+		Bucket:  aws.String(defaultBucket),
+		MaxKeys: aws.Int32(0),
+	})
+	ts.OK(err)
+	if len(v1.Contents) != 0 || aws.ToBool(v1.IsTruncated) || aws.ToInt32(v1.MaxKeys) != 0 {
+		t.Fatalf("ListObjects: %d keys, truncated %v, max keys %d",
+			len(v1.Contents), aws.ToBool(v1.IsTruncated), aws.ToInt32(v1.MaxKeys))
+	}
+
+	v2, err := svc.ListObjectsV2(context.TODO(), &s3.ListObjectsV2Input{
+		Bucket:  aws.String(defaultBucket),
+		MaxKeys: aws.Int32(0),
+	})
+	ts.OK(err)
+	if len(v2.Contents) != 0 || aws.ToBool(v2.IsTruncated) || aws.ToInt32(v2.KeyCount) != 0 ||
+		v2.NextContinuationToken != nil {
+		t.Fatalf("ListObjectsV2: %d keys, truncated %v, key count %d, token %v",
+			len(v2.Contents), aws.ToBool(v2.IsTruncated), aws.ToInt32(v2.KeyCount), v2.NextContinuationToken)
 	}
 }
 
